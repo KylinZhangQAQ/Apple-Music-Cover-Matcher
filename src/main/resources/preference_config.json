@@ -1,0 +1,140 @@
+{
+  "configs": [
+    {
+      "title": "快速进入工作台",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "打开 Apple Music 封面管理工作台",
+          "summary": "进入完整可视化管理界面（首页统计、自动匹配、单曲搜索、高清对比预览与批量管理，快捷键 Ctrl+Alt+C）",
+          "arrow_type": "none",
+          "on_click": "com.applemusic.covermatcher.integration.SpwPluginActions.openWorkspaceHome"
+        },
+        {
+          "type": "button",
+          "title": "匹配当前播放歌曲封面",
+          "summary": "立即读取当前正在播放的歌曲并搜索 Apple Music 候选封面",
+          "arrow_type": "none",
+          "on_click": "com.applemusic.covermatcher.integration.SpwPluginActions.openManualMatchCurrent"
+        },
+        {
+          "type": "button",
+          "title": "全曲库自动匹配封面",
+          "summary": "进入自动匹配任务页，批量扫描并匹配本地曲库缺失的专辑封面",
+          "arrow_type": "none",
+          "on_click": "com.applemusic.covermatcher.integration.SpwPluginActions.openAutoMatch"
+        },
+        {
+          "type": "button",
+          "title": "管理已保存独立封面库",
+          "summary": "浏览、替换、恢复或删除插件独立存储的专辑与单曲封面",
+          "arrow_type": "none",
+          "on_click": "com.applemusic.covermatcher.integration.SpwPluginActions.openCoverLibrary"
+        }
+      ]
+    },
+    {
+      "title": "核心显示与自动匹配配置",
+      "config": "config.json",
+      "preferences": [
+        {
+          "key": "cover.override_main_player",
+          "type": "switch",
+          "title": "启用主播放界面独立封面覆盖",
+          "summary": "播放歌曲时按「单曲独立封面 > 专辑默认封面 > SPW 原始封面」显示，绝不修改原始音频文件",
+          "default_value": true
+        },
+        {
+          "key": "compat.amll_enabled",
+          "type": "switch",
+          "title": "AMLL 兼容模式",
+          "summary": "开启后为 AMLL into SPW 播放页大图提供专用缓存同步与图像适配；关闭后不激活 AMLL 专用兼容逻辑，不干扰其他插件",
+          "default_value": false
+        },
+        {
+          "key": "match.auto_match_on_play",
+          "type": "switch",
+          "title": "播放歌曲时自动匹配缺失封面",
+          "summary": "切换到尚未建立独立封面映射的歌曲时，自动在后台查询高可信度 Apple Music 封面",
+          "default_value": false
+        },
+        {
+          "key": "match.auto_apply_high_confidence",
+          "type": "switch",
+          "title": "自动应用匹配结果（高/中可信度）",
+          "summary": "自动匹配产生高可信度或中可信度候选时直接保存独立封面并建立映射；关闭后统一等待人工确认",
+          "default_value": true
+        },
+        {
+          "key": "match.high_threshold",
+          "type": "seekbar",
+          "title": "高可信度自动应用阈值 (%)",
+          "default_value": 85.0,
+          "min": 65.0,
+          "max": 98.0
+        },
+        {
+          "key": "artwork.preferred_quality",
+          "type": "list",
+          "title": "封面图片下载分辨率",
+          "summary": "选择从 Apple Music 官方 CDN 获取的独立封面分辨率档位",
+          "entries": [
+            "超清原画 (最高 3000×3000)",
+            "高清标准 (1200×1200)",
+            "轻量快速 (600×600)"
+          ],
+          "entry_values": [
+            "3000",
+            "1200",
+            "600"
+          ],
+          "default_value": "1200"
+        },
+        {
+          "key": "apple.storefront",
+          "type": "list",
+          "title": "首选 Apple Music 曲库地区",
+          "summary": "自动匹配优先查询的曲库分区（未命中时自动跨区回退补充）",
+          "entries": [
+            "中国大陆 (CN)",
+            "中国香港 (HK)",
+            "中国台湾 (TW)",
+            "日本 (JP)",
+            "美国 (US)",
+            "英国 (GB)"
+          ],
+          "entry_values": [
+            "CN",
+            "HK",
+            "TW",
+            "JP",
+            "US",
+            "GB"
+          ],
+          "default_value": "CN"
+        }
+      ]
+    },
+    {
+      "title": "存储目录与缓存维护",
+      "config": "config.json",
+      "preferences": [
+        {
+          "type": "button",
+          "title": "打开独立封面数据目录",
+          "summary": "在 Windows 文件资源管理器中查看插件保存的独立封面、缩略图与数据库",
+          "arrow_type": "none",
+          "on_click": "com.applemusic.covermatcher.integration.SpwPluginActions.openDataDirectory"
+        },
+        {
+          "type": "button",
+          "title": "清理搜索与临时缓存",
+          "summary": "释放搜索响应缓存与预览临时文件，不影响已建立的正式封面映射",
+          "arrow_type": "none",
+          "on_click": "com.applemusic.covermatcher.integration.SpwPluginActions.clearPluginCaches"
+        }
+      ]
+    }
+  ]
+}

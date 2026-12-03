@@ -1,0 +1,1044 @@
+@file:OptIn(
+    com.xuncorp.spw.workshop.api.UnstableSpwWorkshopApi::class,
+    androidx.compose.runtime.InternalComposeApi::class,
+)
+
+package com.applemusic.covermatcher.integration
+
+import androidx.compose.foundation.Image
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Composer
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.currentComposer
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier as ComposeModifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.toComposeImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import com.applemusic.covermatcher.diagnostics.PluginLogger
+import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
+import com.xuncorp.spw.workshop.api.PluginPermission
+import com.xuncorp.spw.workshop.api.WorkshopApi
+import com.xuncorp.spw.workshop.api.hook.ComposableHook
+import com.xuncorp.spw.workshop.api.hook.HookHandle
+import com.xuncorp.spw.workshop.api.hook.MethodHook
+import com.xuncorp.spw.workshop.api.hook.MethodHookParam
+import com.xuncorp.spw.workshop.api.hook.UiHookCall
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.awt.RenderingHints
+import java.awt.image.BufferedImage
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionStage
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+import javax.imageio.ImageIO
+import javax.swing.SwingUtilities
+
+/**
+ * SPW 主播放界面独立封面显示集成适配器。
+ *
+ * 核心职责：
+ * 1. 通过官方 HookRegistrar 拦截宿主 TagParser 封面解码请求与 Library.getCoverById，优先加载插件独立封面。
+ * 2. 当无独立封面映射或插件覆盖关闭时，零侵入回退至宿主原始封面加载逻辑。
+ * 3. 通过 playbackEpoch 与路径核验防止快速连续切歌时异步封面串歌。
+ * 4. 提供 readOriginalEmbeddedCover 方法（带 ThreadLocal 绕过标识），供插件对比视图读取真实的原始音频内嵌封面。
+ * 5. 插件停用时完整释放所有 HookHandle，立即恢复宿主原始封面行为。
+ */
+class SpwCoverDisplayAdapter(
+    private val spwVersion: String,
+    private val cacheDir: Path?,
+    private val logger: PluginLogger,
+    private var resolver: CoverPathResolver,
+    amllCompatBridgeOverride: AmllCompatBridge? = null,
+) : AutoCloseable {
+
+    private val amllCompatBridge: AmllCompatBridge = amllCompatBridgeOverride ?: AmllCompatBridge(
+        logger = logger,
+        coverPathResolver = { trackId, songPath ->
+            runCatching { resolver.resolve(trackId = trackId, songPath = songPath) }.getOrNull()
+        },
+    )
+
+    fun interface CoverPathResolver {
+        /**
+         * 查询指定曲目的生效独立封面路径（优先级：单曲独立封面 > 专辑默认封面 > null 回退宿主原始封面）。
+         */
+        fun resolve(trackId: String?, songPath: String?): Path?
+    }
+
+    private data class BitmapCacheKey(
+        val normalizedPath: String,
+        val lastModifiedMillis: Long,
+        val targetWidth: Int,
+        val targetHeight: Int,
+    )
+
+    private val installed = AtomicBoolean(false)
+    private val overrideEnabled = AtomicBoolean(true)
+    private val playbackEpoch = AtomicLong(0L)
+    private val handles = mutableListOf<HookHandle>()
+    private val hookMissLogBudget = AtomicInteger(0)
+    private val byteHitLogBudget = AtomicInteger(0)
+    private val listHitLogBudgetByCategory = ConcurrentHashMap<String, AtomicInteger>()
+    private val listEntryLogBudgetByCategory = ConcurrentHashMap<String, AtomicInteger>()
+
+    @Volatile
+    private var hostClassLoader: ClassLoader? = null
+
+    @Volatile
+    private var byteCoverHookCount: Int = 0
+
+    @Volatile
+    private var listCoverHookCount: Int = 0
+
+    @Volatile
+    private var currentTrack: MediaItem? = null
+
+    @Volatile
+    var compatibilityReport: SpwHostCoverTargets.CompatibilityReport = SpwHostCoverTargets.CompatibilityReport(
+        spwVersion = spwVersion,
+        tagParserHookReady = false,
+        libraryCoverHookReady = false,
+        fullScreenCoverHookReady = false,
+        playbackMonitorReady = false,
+        details = listOf("尚未初始化"),
+    )
+        private set
+
+    /**
+     * 供 Compose 层订阅的版本计数；当应用、替换、删除独立封面或切换覆盖开关时递增。
+     */
+    var liveCoverRevision by mutableLongStateOf(0L)
+        private set
+
+    private val bitmapCache = object : LinkedHashMap<BitmapCacheKey, ImageBitmap>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BitmapCacheKey, ImageBitmap>?): Boolean =
+            size > MAX_BITMAP_CACHE
+    }
+
+    private val listThumbnailCache = object : LinkedHashMap<BitmapCacheKey, ImageBitmap>(64, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BitmapCacheKey, ImageBitmap>?): Boolean =
+            size > MAX_LIST_THUMBNAIL_CACHE
+    }
+
+    fun updateResolver(next: CoverPathResolver) {
+        resolver = next
+        invalidateCoverCache()
+    }
+
+    fun setOverrideEnabled(enabled: Boolean) {
+        if (overrideEnabled.getAndSet(enabled) != enabled) {
+            logger.info(TAG, "主播放界面独立封面覆盖开关已更新为: $enabled")
+            invalidateCoverCache()
+        }
+    }
+
+    fun isOverrideEnabled(): Boolean = overrideEnabled.get()
+
+    /**
+     * 动态启停 AMLL into SPW 兼容模式（默认关闭，幂等可重复切换）。
+     */
+    fun setAmllCompatModeEnabled(enabled: Boolean) {
+        if (enabled) {
+            amllCompatBridge.enable(
+                currentTrackId = currentTrack?.id,
+                currentTrackPath = currentTrack?.path,
+                overrideActive = overrideEnabled.get() && installed.get(),
+            )
+        } else {
+            amllCompatBridge.disable(currentTrackId = currentTrack?.id)
+        }
+    }
+
+    fun isAmllCompatModeEnabled(): Boolean = amllCompatBridge.isEnabled()
+
+    fun amllCompatStatus(): AmllCompatBridge.StatusSnapshot = amllCompatBridge.currentStatus()
+
+    fun isInstalled(): Boolean = installed.get()
+
+    /**
+     * 切歌事件通知，递增防串歌纪元令牌，记录最新曲目快照。
+     */
+    fun onTrackChanged(mediaItem: MediaItem?): Long {
+        val nextEpoch = playbackEpoch.incrementAndGet()
+        currentTrack = mediaItem
+        liveCoverRevision++
+        if (amllCompatBridge.isEnabled() && mediaItem != null) {
+            amllCompatBridge.onCoverStateChanged(
+                trackId = mediaItem.id,
+                songPath = mediaItem.path,
+                clearAllCache = false,
+                overrideActive = overrideEnabled.get() && installed.get(),
+                reason = "track-changed",
+            )
+        }
+        return nextEpoch
+    }
+
+    fun currentEpoch(): Long = playbackEpoch.get()
+
+    /**
+     * 在异步任务完成时校验目标曲目是否仍为当前播放曲目，防止快速切歌串歌。
+     */
+    fun isStillCurrentTrack(expectedEpoch: Long, trackId: String?, songPath: String?): Boolean {
+        if (playbackEpoch.get() != expectedEpoch) return false
+        val active = currentTrack ?: return false
+        if (!trackId.isNullOrBlank() && active.id.isNotBlank() && active.id != trackId) return false
+        if (!songPath.isNullOrBlank() && active.path.isNotBlank() &&
+            normalizePathKey(active.path) != normalizePathKey(songPath)
+        ) {
+            return false
+        }
+        return true
+    }
+
+    /**
+     * 安装宿主封面拦截 Hook。若缺少 CLASS_TRANSFORM 权限或宿主签名不匹配，安全降级并记录详细原因。
+     */
+    @Synchronized
+    fun install(): SpwHostCoverTargets.CompatibilityReport {
+        if (installed.get()) return compatibilityReport
+
+        if (!WorkshopApi.manager.isPermissionGranted(PluginPermission.CLASS_TRANSFORM)) {
+            compatibilityReport = SpwHostCoverTargets.CompatibilityReport(
+                spwVersion = spwVersion,
+                tagParserHookReady = false,
+                libraryCoverHookReady = false,
+                fullScreenCoverHookReady = false,
+                playbackMonitorReady = false,
+                details = listOf("未获得 CLASS_TRANSFORM（类变换）权限，主播放界面封面替换未启用。请在 SPW 模组管理中授予权限。"),
+            )
+            logger.warn(TAG, compatibilityReport.details.first())
+            return compatibilityReport
+        }
+
+        val targetsCacheFile = cacheDir?.resolve("host-cover-targets.properties")
+        val targets = SpwHostCoverTargets.discover(
+            spwVersion = spwVersion,
+            cacheFile = targetsCacheFile,
+            logger = logger,
+        )
+        hostClassLoader = targets.hostClassLoader
+        val report = targets.toReport()
+
+        try {
+            // Hook 1: TagParser.(String, int, int) -> ImageBitmap
+            targets.tagParserReadImage?.let { readImageMethod ->
+                handles += WorkshopApi.hookRegistrar.hookMethod(
+                    className = readImageMethod.declaringClass.name,
+                    methodName = readImageMethod.name,
+                    parameterTypes = readImageMethod.parameterTypes.map { it.name },
+                    // 使用 priority = 35（低于默认 50），确保其他默认优先级插件（如动画封面插件的 after 观察器）
+                    // 先进入调用栈并在 after 阶段拿到本插件替换后的 ImageBitmap，同时依然跳过宿主原方法冗余 IO
+                    callback = object : MethodHook(priority = 35) {
+                        override fun before(call: MethodHookParam) {
+                            if (!installed.get() || !overrideEnabled.get() || BYPASS_COVER_HOOK.get() == true) return
+                            val songPath = call.args.getOrNull(0) as? String ?: return
+                            if (songPath.isBlank()) return
+                            val reqWidth = (call.args.getOrNull(1) as? Int) ?: DEFAULT_DECODE_SIZE
+                            val reqHeight = (call.args.getOrNull(2) as? Int) ?: DEFAULT_DECODE_SIZE
+
+                            val matchedTrackId = currentTrack
+                                ?.takeIf { normalizePathKey(it.path) == normalizePathKey(songPath) }
+                                ?.id
+                                ?.takeIf(String::isNotBlank)
+
+                            val coverFile = runCatching {
+                                resolver.resolve(trackId = matchedTrackId, songPath = songPath)
+                            }.onFailure { error ->
+                                logger.warn(TAG, "查询独立封面映射异常，回退原始封面: $songPath", error)
+                            }.getOrNull() ?: run {
+                                logHookMiss("readImage", songPath)
+                                return
+                            }
+
+                            val decoded = decodeIndependentBitmap(coverFile, reqWidth, reqHeight) ?: run {
+                                logHookMiss("readImage-decode", songPath)
+                                return
+                            }
+                            logger.debug(
+                                TAG,
+                                "readImage 命中: path=$songPath matchedId=${matchedTrackId ?: "<path>"} " +
+                                    "resolved=$coverFile size=${decoded.width}x${decoded.height}",
+                            )
+                            call.setResult(decoded)
+                        }
+                    },
+                )
+            }
+
+            // Hook 1b: TagParser.readImageToByteArray(Vri) / readImageToByteArrayOrThrow(Vri) -> byte[]
+            // 覆盖底部播放栏与列表的 Coil AudioCoverFetcher/CoverFetcher 链路。
+            targets.tagParserReadImageBytes.forEach { byteMethod ->
+                runCatching {
+                    val handle = WorkshopApi.hookRegistrar.hookMethod(
+                        className = byteMethod.declaringClass.name,
+                        methodName = byteMethod.name,
+                        parameterTypes = byteMethod.parameterTypes.map { it.name },
+                        callback = object : MethodHook(priority = 35) {
+                            override fun before(call: MethodHookParam) {
+                                if (!installed.get() || !overrideEnabled.get() || BYPASS_COVER_HOOK.get() == true) return
+                                val vri = call.args.getOrNull(0) ?: return
+                                val songPath = runCatching { vri.toString() }.getOrNull()
+                                    ?.takeIf(String::isNotBlank) ?: return
+                                val matchedTrackId = currentTrack
+                                    ?.takeIf { normalizePathKey(it.path) == normalizePathKey(songPath) }
+                                    ?.id
+                                    ?.takeIf(String::isNotBlank)
+                                val coverFile = runCatching {
+                                    resolver.resolve(trackId = matchedTrackId, songPath = songPath)
+                                }.onFailure { error ->
+                                    logger.warn(TAG, "查询字节封面映射异常，回退原始封面: $songPath", error)
+                                }.getOrNull() ?: run {
+                                    logHookMiss(byteMethod.name, songPath)
+                                    return
+                                }
+                                if (!Files.isRegularFile(coverFile)) {
+                                    logHookMiss("${byteMethod.name}-missing", songPath)
+                                    return
+                                }
+                                val bytes = if (amllCompatBridge.isEnabled()) {
+                                    amllCompatBridge.loadAmllFriendlyCoverBytes(coverFile)
+                                        ?: runCatching { Files.readAllBytes(coverFile) }
+                                            .onFailure { logger.warn(TAG, "读取独立封面字节失败: $coverFile", it) }
+                                            .getOrNull()
+                                } else {
+                                    runCatching { Files.readAllBytes(coverFile) }
+                                        .onFailure { logger.warn(TAG, "读取独立封面字节失败: $coverFile", it) }
+                                        .getOrNull()
+                                }?.takeIf { it.isNotEmpty() } ?: return
+                                if (byteHitLogBudget.getAndIncrement() < 60) {
+                                    logger.debug(
+                                        TAG,
+                                        "${byteMethod.name} 命中: path=$songPath bytes=${bytes.size} " +
+                                            "amllCompat=${amllCompatBridge.isEnabled()}",
+                                    )
+                                }
+                                call.setResult(bytes)
+                            }
+                        },
+                    )
+                    handles += handle
+                    byteCoverHookCount++
+                }.onFailure { error ->
+                    logger.warn(TAG, "注册字节封面 Hook 失败 (${byteMethod.name})，已跳过", error)
+                }
+            }
+
+            // Diagnostic Hook: PlaybackMonitorKt.updateImageBitmap(PlaybackMonitor, RefCountedImageBitmap)
+            // 仅用于确认宿主是否把 Hook 返回的位图送入 PlaybackMonitor 状态流，不修改结果。
+            runCatching {
+                val monitorKt = Class.forName(
+                    "com.xuncorp.voxzen.service.PlaybackMonitorKt",
+                    false,
+                    targets.hostClassLoader,
+                )
+                val updateMethod = monitorKt.declaredMethods.firstOrNull { method ->
+                    Modifier.isStatic(method.modifiers) &&
+                        method.name == "updateImageBitmap" &&
+                        method.parameterCount == 2
+                } ?: return@runCatching
+                val handle = WorkshopApi.hookRegistrar.hookMethod(
+                    className = updateMethod.declaringClass.name,
+                    methodName = updateMethod.name,
+                    parameterTypes = updateMethod.parameterTypes.map { it.name },
+                    callback = object : MethodHook(priority = 35) {
+                        override fun before(call: MethodHookParam) {
+                            val bitmap = call.args.getOrNull(1)
+                            if (bitmap == null && overrideEnabled.get() && currentTrack != null) {
+                                val track = currentTrack
+                                val coverFile = track?.let { item ->
+                                    runCatching {
+                                        resolver.resolve(trackId = item.id, songPath = item.path)
+                                    }.getOrNull()
+                                }
+                                if (coverFile != null) {
+                                    // 宿主在启动/刷新竞态中会把已解码结果置为 null；有插件映射时保留上一次非空位图。
+                                    call.setResult(Unit)
+                                    if (hookMissLogBudget.getAndIncrement() < 80) {
+                                        logger.debug(TAG, "抑制宿主 null 封面，保留插件位图: ${track?.title}")
+                                    }
+                                    return
+                                }
+                            }
+                            if (hookMissLogBudget.getAndIncrement() < 80) {
+                                logger.debug(
+                                    TAG,
+                                    "PlaybackMonitor.updateImageBitmap: " +
+                                        (bitmap?.javaClass?.name ?: "null"),
+                                )
+                            }
+                        }
+                    },
+                )
+                handles += handle
+            }.onFailure { error ->
+                logger.debug(TAG, "PlaybackMonitor.updateImageBitmap 诊断 Hook 未启用: ${error.message}")
+            }
+
+            // Hook 2: WorkshopApi.library.getCoverById(String) -> CompletionStage<ByteArray?>
+            // 当 AMLL 兼容模式开启时放行原生 getCoverById，由 AmllCompatBridge 直接通过 AMLL 自身的
+            // CoverPaletteReader.decode + cache 同步，并由 Hook 1b 覆盖底层字节读取。
+            targets.libraryGetCoverById?.let { getCoverMethod ->
+                handles += WorkshopApi.hookRegistrar.hookMethod(
+                    className = getCoverMethod.declaringClass.name,
+                    methodName = getCoverMethod.name,
+                    parameterTypes = listOf(String::class.java.name),
+                    callback = object : MethodHook(priority = 35) {
+                        override fun before(call: MethodHookParam) {
+                            if (!installed.get() || !overrideEnabled.get() || BYPASS_COVER_HOOK.get() == true) return
+                            if (amllCompatBridge.isEnabled()) return
+                            val trackId = call.args.getOrNull(0) as? String ?: return
+                            if (trackId.isBlank()) return
+
+                            val matchedPath = currentTrack
+                                ?.takeIf { it.id == trackId }
+                                ?.path
+                                ?.takeIf(String::isNotBlank)
+
+                            val coverFile = runCatching {
+                                resolver.resolve(trackId = trackId, songPath = matchedPath)
+                            }.getOrNull() ?: run {
+                                logHookMiss("getCoverById", trackId)
+                                return
+                            }
+
+                            if (!Files.isRegularFile(coverFile)) return
+                            val bytes = runCatching { Files.readAllBytes(coverFile) }
+                                .onFailure { logger.warn(TAG, "读取独立封面字节失败: $coverFile", it) }
+                                .getOrNull()
+                                ?.takeIf { it.isNotEmpty() } ?: return
+
+                            logger.debug(TAG, "getCoverById 命中: trackId=$trackId resolved=$coverFile bytes=${bytes.size}")
+                            call.setResult(CompletableFuture.completedFuture<ByteArray?>(bytes))
+                        }
+                    },
+                )
+            }
+
+            // Hook 3: 曲库歌曲列表 / 搜索列表 / 歌单列表 / 专辑卡片 / 专辑详情头图 (AudioCoverImage)
+            // - TrackItem 调用 AudioCoverImage 时省略了 contentScale（defaultMask=16），SPW WorkshopUiHookTransformer
+            //   会在 defaultMask!=0 时跳过 replaceComposable，但会无条件执行 afterComposable；
+            //   且 TrackItem 中 AudioCoverImage 位于 Box 内，因此对 TrackItem 注册 afterComposable，
+            //   使用完全相同的 48.dp + 4.dp 圆角裁切 modifier 像素级覆盖绘制插件封面，未匹配/解码中零额外绘制。
+            // - AlbumCover 与 AlbumContentScreen 显式传参（defaultMask=0），使用 replaceComposable 替换绘制。
+            val audioCoverImageMethod = targets.audioCoverImageMethod
+            val audioCoverGetVriMethod = targets.audioCoverGetVriMethod
+            if (audioCoverImageMethod != null && audioCoverGetVriMethod != null) {
+                targets.listCoverCallSites.forEach { site ->
+                    runCatching {
+                        val isTrackItem = site.role == ROLE_TRACK_ITEM
+                        val handle = if (isTrackItem) {
+                            WorkshopApi.hookRegistrar.afterComposable(
+                                className = site.ownerClass,
+                                methodName = site.methodName,
+                                inClass = site.callerClass,
+                                parameterTypes = null,
+                                priority = 35,
+                                content = object : ComposableHook() {
+                                    @Composable
+                                    override fun Content(call: UiHookCall) {
+                                        RenderTrackItemCoverOverlay(
+                                            call = call,
+                                            site = site,
+                                            audioCoverGetVriMethod = audioCoverGetVriMethod,
+                                        )
+                                    }
+                                },
+                            )
+                        } else {
+                            WorkshopApi.hookRegistrar.replaceComposable(
+                                className = site.ownerClass,
+                                methodName = site.methodName,
+                                inClass = site.callerClass,
+                                parameterTypes = null,
+                                priority = 35,
+                                content = object : ComposableHook() {
+                                    @Composable
+                                    override fun Content(call: UiHookCall) {
+                                        RenderListOrAlbumCover(
+                                            call = call,
+                                            site = site,
+                                            audioCoverImageMethod = audioCoverImageMethod,
+                                            audioCoverGetVriMethod = audioCoverGetVriMethod,
+                                        )
+                                    }
+                                },
+                            )
+                        }
+                        handles += handle
+                        listCoverHookCount++
+                    }.onFailure { error ->
+                        logger.warn(TAG, "注册列表/专辑封面 Hook 失败 (${site.role})，已跳过", error)
+                    }
+                }
+            }
+
+            installed.set(handles.isNotEmpty())
+            compatibilityReport = report
+            bumpLiveCoverRevisionOnUiThread()
+            invalidateHostCompositions()
+            if (amllCompatBridge.isEnabled()) {
+                amllCompatBridge.onCoverStateChanged(
+                    trackId = currentTrack?.id,
+                    songPath = currentTrack?.path,
+                    clearAllCache = true,
+                    overrideActive = overrideEnabled.get(),
+                    reason = "adapter-installed",
+                )
+            }
+            logger.info(
+                TAG,
+                "主播放界面封面集成安装完成 (共注册 ${handles.size} 个 Hook，其中字节封面 Hook $byteCoverHookCount 个，列表/专辑 UI Hook $listCoverHookCount 个): " +
+                    report.details.joinToString("; "),
+            )
+            return compatibilityReport
+        } catch (error: Throwable) {
+            logger.error(TAG, "安装主界面封面 Hook 失败，正在执行原子回滚", error)
+            uninstallHooks()
+            compatibilityReport = report.copy(
+                tagParserHookReady = false,
+                libraryCoverHookReady = false,
+                fullScreenCoverHookReady = false,
+                details = report.details + "Hook 注册异常已安全回滚: ${error.message}",
+            )
+            return compatibilityReport
+        }
+    }
+
+    /**
+     * 绕过插件自身的覆盖 Hook，读取音频文件真实的原始内嵌封面字节（用于对比预览与存在性检测）。
+     */
+    fun readOriginalEmbeddedCover(trackId: String): CompletionStage<ByteArray?> {
+        if (trackId.isBlank() || !WorkshopApi.manager.isPermissionGranted(PluginPermission.LIBRARY_READ)) {
+            return CompletableFuture.completedFuture(null)
+        }
+        BYPASS_COVER_HOOK.set(true)
+        return try {
+            WorkshopApi.library.getCoverById(trackId)
+        } finally {
+            BYPASS_COVER_HOOK.remove()
+        }
+    }
+
+    /**
+     * 当封面映射发生新增、替换或删除时调用，清理位图缓存并通知界面刷新。
+     */
+    fun invalidateCoverCache() {
+        synchronized(bitmapCache) {
+            bitmapCache.clear()
+        }
+        synchronized(listThumbnailCache) {
+            listThumbnailCache.clear()
+        }
+        liveCoverRevision++
+        requestHostCoverRefresh()
+        amllCompatBridge.onCoverStateChanged(
+            trackId = currentTrack?.id,
+            songPath = currentTrack?.path,
+            clearAllCache = true,
+            overrideActive = overrideEnabled.get() && installed.get(),
+            reason = "cover-cache-invalidated",
+        )
+    }
+
+    /**
+     * 曲库同步完成后调用，通知已渲染的列表/专辑缩略图组件按最新专辑键重新求值。
+     */
+    fun notifyLibraryMappingsSynced() {
+        liveCoverRevision++
+        amllCompatBridge.onCoverStateChanged(
+            trackId = currentTrack?.id,
+            songPath = currentTrack?.path,
+            clearAllCache = true,
+            overrideActive = overrideEnabled.get() && installed.get(),
+            reason = "library-mappings-synced",
+        )
+    }
+
+    /**
+     * 请求宿主重新解码当前播放封面（切歌稳定、映射变更、启停插件时调用）。
+     * 若当前曲目已有独立封面，直接把 Skia 位图推入 PlaybackMonitor 状态流，
+     * 绕过宿主 isCurrentMediaItem/原始解码的竞态；否则回退到宿主自身刷新。
+     */
+    fun requestHostCoverRefresh() {
+        if (!overrideEnabled.get()) {
+            refreshHostCurrentCover()
+            return
+        }
+        val track = currentTrack
+        val coverFile = track?.let { item ->
+            runCatching { resolver.resolve(trackId = item.id, songPath = item.path) }.getOrNull()
+        }
+        if (coverFile != null && pushCoverToPlaybackMonitor(coverFile)) {
+            return
+        }
+        refreshHostCurrentCover()
+    }
+
+    /**
+     * 直接把插件封面推入宿主 PlaybackMonitor 的 imageBitmap SharedFlow。
+     *
+     * 宿主 PlaybackService.updateImageBitmap 在部分启动/刷新时序下会把结果置为 null
+     * （已用诊断 Hook 观测到 readImage 命中但 PlaybackMonitor.updateImageBitmap(null)）。
+     * 该路径只对已有映射的当前曲目生效，并复用宿主的 RefCountedImageBitmap 类型。
+     */
+    private fun pushCoverToPlaybackMonitor(coverFile: Path): Boolean {
+        val loader = hostClassLoader ?: return false
+        return runCatching {
+            val bitmap = decodeIndependentBitmap(coverFile, DEFAULT_DECODE_SIZE, DEFAULT_DECODE_SIZE)
+                ?: return false
+            val imageBitmapClass = Class.forName("androidx.compose.ui.graphics.ImageBitmap", false, loader)
+            val skiaAsset = Class.forName("androidx.compose.ui.graphics.SkiaImageAsset_skikoKt", false, loader)
+            val skiaBitmap = skiaAsset.getMethod("asSkiaBitmap", imageBitmapClass).invoke(null, bitmap)
+            val refClass = Class.forName("com.xuncorp.voxzen.image.RefCountedImageBitmap", false, loader)
+            val ctor = refClass.declaredConstructors.firstOrNull { it.parameterCount == 1 } ?: return false
+            ctor.trySetAccessible()
+            val ref = ctor.newInstance(skiaBitmap)
+            val monitorClass = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitor", false, loader)
+            val monitor = monitorClass.getField("INSTANCE").get(null)
+            val monitorKt = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitorKt", false, loader)
+            val update = monitorKt.declaredMethods.firstOrNull {
+                Modifier.isStatic(it.modifiers) && it.name == "updateImageBitmap" && it.parameterCount == 2
+            } ?: return false
+            update.trySetAccessible()
+            update.invoke(null, monitor, ref)
+            logger.debug(TAG, "已直接推送插件封面到 PlaybackMonitor: $coverFile")
+            true
+        }.onFailure { error ->
+            logger.warn(TAG, "直接推送封面到 PlaybackMonitor 失败，回退宿主刷新", error)
+        }.getOrDefault(false)
+    }
+
+    /**
+     * 请求宿主重新解码当前播放封面。
+     *
+     * 宿主 PlaybackController.INSTANCE.refreshCurrentCover() 是 1.19.3 的公开入口，
+     * 会异步触发 PlaybackService.updateImageBitmap -> TagParser.readImage 或原始封面回退。
+     * 反射失败时仅记录日志，不影响插件其它功能。
+     */
+    private fun refreshHostCurrentCover() {
+        val loader = hostClassLoader
+            ?: runCatching { WorkshopApi.instance.javaClass.classLoader }.getOrNull()
+            ?: return
+        runCatching {
+            val controller = Class.forName("com.xuncorp.voxzen.service.PlaybackController", false, loader)
+            val instance = controller.getField("INSTANCE").get(null)
+            controller.getMethod("refreshCurrentCover").invoke(instance)
+            logger.debug(TAG, "已请求宿主刷新当前播放封面")
+        }.onFailure { error ->
+            logger.debug(TAG, "宿主当前封面刷新不可用: ${error.message}")
+        }
+    }
+
+    private fun logHookMiss(kind: String, path: String) {
+        val index = hookMissLogBudget.getAndIncrement()
+        if (index < 40) {
+            logger.debug(TAG, "$kind 未命中封面映射: path=$path")
+        }
+    }
+
+    @Composable
+    private fun RenderTrackItemCoverOverlay(
+        call: UiHookCall,
+        site: SpwHostCoverTargets.ListCoverCallSite,
+        audioCoverGetVriMethod: Method,
+    ) {
+        val revision = liveCoverRevision
+        val audioCover = call.arguments.getOrNull(0)
+        val songPath = remember(audioCover) {
+            extractAudioCoverPath(audioCover, audioCoverGetVriMethod)
+        }
+        val coverFile = remember(songPath, revision) {
+            if (!installed.get() || !overrideEnabled.get() || songPath.isNullOrBlank()) {
+                null
+            } else {
+                runCatching { resolver.resolve(trackId = null, songPath = songPath) }
+                    .getOrNull()
+                    ?.takeIf { Files.isRegularFile(it) }
+            }
+        }
+        val entryCounter = listEntryLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
+        if (entryCounter.getAndIncrement() < 12) {
+            logger.debug(
+                TAG,
+                "TrackItemCoverOverlay(${site.role}): args=${call.arguments.size} " +
+                    "path=$songPath resolved=${coverFile?.fileName}",
+            )
+        }
+
+        // 未匹配或覆盖关闭时直接返回，保持底层宿主原始 AudioCoverImage 零干扰显示
+        if (coverFile == null) return
+
+        val readyBitmap = rememberListCoverBitmap(
+            coverFile = coverFile,
+            revision = revision,
+            decodeSizePx = site.decodeSizePx,
+        ) ?: return
+
+        val hitCounter = listHitLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
+        if (hitCounter.getAndIncrement() < 25) {
+            logger.debug(TAG, "列表封面替换命中 (${site.role}): path=$songPath resolved=$coverFile")
+        }
+        val modifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
+        Image(
+            bitmap = readyBitmap,
+            contentDescription = null,
+            modifier = modifier,
+            contentScale = ContentScale.Crop,
+        )
+    }
+
+    @Composable
+    private fun RenderListOrAlbumCover(
+        call: UiHookCall,
+        site: SpwHostCoverTargets.ListCoverCallSite,
+        audioCoverImageMethod: Method,
+        audioCoverGetVriMethod: Method,
+    ) {
+        val revision = liveCoverRevision
+        val audioCover = call.arguments.getOrNull(0)
+        val songPath = remember(audioCover) {
+            extractAudioCoverPath(audioCover, audioCoverGetVriMethod)
+        }
+        val coverFile = remember(songPath, revision) {
+            if (!installed.get() || !overrideEnabled.get() || songPath.isNullOrBlank()) {
+                null
+            } else {
+                runCatching { resolver.resolve(trackId = null, songPath = songPath) }
+                    .getOrNull()
+                    ?.takeIf { Files.isRegularFile(it) }
+            }
+        }
+        val entryCounter = listEntryLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
+        if (entryCounter.getAndIncrement() < 12) {
+            logger.debug(
+                TAG,
+                "RenderListOrAlbumCover(${site.role}): args=${call.arguments.size} " +
+                    "path=$songPath resolved=${coverFile?.fileName}",
+            )
+        }
+
+        if (coverFile == null) {
+            InvokeOriginalAudioCoverImage(call, audioCoverImageMethod)
+            return
+        }
+
+        val readyBitmap = rememberListCoverBitmap(
+            coverFile = coverFile,
+            revision = revision,
+            decodeSizePx = site.decodeSizePx,
+        )
+        if (readyBitmap != null) {
+            val hitCounter = listHitLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
+            if (hitCounter.getAndIncrement() < 25) {
+                logger.debug(TAG, "专辑封面替换命中 (${site.role}): path=$songPath resolved=$coverFile")
+            }
+            val modifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
+            val contentScale = (call.arguments.getOrNull(4) as? ContentScale) ?: ContentScale.Crop
+            Image(
+                bitmap = readyBitmap,
+                contentDescription = null,
+                modifier = modifier,
+                contentScale = contentScale,
+            )
+        } else {
+            InvokeOriginalAudioCoverImage(call, audioCoverImageMethod)
+        }
+    }
+
+    @Composable
+    private fun rememberListCoverBitmap(
+        coverFile: Path,
+        revision: Long,
+        decodeSizePx: Int,
+    ): ImageBitmap? {
+        val normalized = remember(coverFile) { coverFile.toAbsolutePath().normalize().toString() }
+        val mtime = remember(coverFile, revision) {
+            runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L)
+        }
+        val cacheKey = remember(normalized, mtime, decodeSizePx) {
+            BitmapCacheKey(normalized, mtime, decodeSizePx, decodeSizePx)
+        }
+        val cached = synchronized(listThumbnailCache) { listThumbnailCache[cacheKey] }
+        var bitmap by remember(cacheKey) { mutableStateOf(cached) }
+
+        if (bitmap == null) {
+            LaunchedEffect(cacheKey) {
+                val decoded = withContext(Dispatchers.IO) {
+                    decodeListThumbnail(coverFile, decodeSizePx, cacheKey)
+                }
+                if (decoded != null) {
+                    bitmap = decoded
+                }
+            }
+        }
+        return bitmap
+    }
+
+    @Composable
+    private fun InvokeOriginalAudioCoverImage(
+        call: UiHookCall,
+        audioCoverImageMethod: Method,
+    ) {
+        val composer: Composer = currentComposer
+        val audioCover = call.arguments.getOrNull(0) ?: return
+        val size = call.arguments.getOrNull(1) ?: return
+        val imageLoader = call.arguments.getOrNull(2) ?: return
+        val modifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
+        val contentScale = (call.arguments.getOrNull(4) as? ContentScale) ?: ContentScale.Fit
+        val failure = call.arguments.getOrNull(5)
+        audioCoverImageMethod.invoke(
+            null,
+            audioCover,
+            size,
+            imageLoader,
+            modifier,
+            contentScale,
+            failure,
+            composer,
+            0,
+            0,
+        )
+    }
+
+    private fun extractAudioCoverPath(audioCover: Any?, getVriMethod: Method): String? {
+        if (audioCover == null) return null
+        return runCatching {
+            getVriMethod.invoke(audioCover)?.toString()?.takeIf(String::isNotBlank)
+        }.getOrNull()
+    }
+
+    internal fun decodeListThumbnail(coverFile: Path, targetSizePx: Int): ImageBitmap? =
+        decodeListThumbnail(coverFile, targetSizePx, null)
+
+    private fun decodeListThumbnail(
+        coverFile: Path,
+        targetSizePx: Int,
+        cacheKey: BitmapCacheKey?,
+    ): ImageBitmap? {
+        if (!Files.isRegularFile(coverFile)) return null
+        val target = targetSizePx.coerceIn(MIN_DECODE_SIZE, MAX_DECODE_SIZE)
+        val key = cacheKey ?: BitmapCacheKey(
+            normalizedPath = coverFile.toAbsolutePath().normalize().toString(),
+            lastModifiedMillis = runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L),
+            targetWidth = target,
+            targetHeight = target,
+        )
+        synchronized(listThumbnailCache) {
+            listThumbnailCache[key]?.let { return it }
+        }
+        val decoded = decodeScaledImageBitmap(coverFile, target, target) ?: return null
+        synchronized(listThumbnailCache) {
+            listThumbnailCache[key] = decoded
+        }
+        return decoded
+    }
+
+    /**
+     * 将插件数据目录中的独立图片文件按宿主请求尺寸安全解码为 Compose ImageBitmap。
+     */
+    internal fun decodeIndependentBitmap(coverFile: Path, reqWidth: Int, reqHeight: Int): ImageBitmap? {
+        if (!Files.isRegularFile(coverFile)) return null
+        val targetW = reqWidth.takeIf { it > 0 }?.coerceIn(MIN_DECODE_SIZE, MAX_DECODE_SIZE) ?: DEFAULT_DECODE_SIZE
+        val targetH = reqHeight.takeIf { it > 0 }?.coerceIn(MIN_DECODE_SIZE, MAX_DECODE_SIZE) ?: DEFAULT_DECODE_SIZE
+        val normalized = coverFile.toAbsolutePath().normalize().toString()
+        val mtime = runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L)
+        val cacheKey = BitmapCacheKey(normalized, mtime, targetW, targetH)
+
+        synchronized(bitmapCache) {
+            bitmapCache[cacheKey]?.let { return it }
+        }
+
+        val decoded = decodeScaledImageBitmap(coverFile, targetW, targetH) ?: return null
+        synchronized(bitmapCache) {
+            bitmapCache[cacheKey] = decoded
+        }
+        return decoded
+    }
+
+    private fun decodeScaledImageBitmap(coverFile: Path, targetW: Int, targetH: Int): ImageBitmap? {
+        return runCatching {
+            val sourceImage = Files.newInputStream(coverFile).use { ImageIO.read(it) }
+                ?: error("无法解码封面图像: $coverFile")
+            try {
+                val srcW = sourceImage.width
+                val srcH = sourceImage.height
+                require(srcW > 0 && srcH > 0) { "无效图片尺寸: ${srcW}x${srcH}" }
+
+                val rendered: BufferedImage = if (srcW <= targetW && srcH <= targetH &&
+                    sourceImage.type == BufferedImage.TYPE_INT_ARGB
+                ) {
+                    sourceImage
+                } else {
+                    val ratio = minOf(targetW.toDouble() / srcW.toDouble(), targetH.toDouble() / srcH.toDouble())
+                        .coerceAtMost(1.0)
+                    val outW = (srcW * ratio).toInt().coerceAtLeast(1)
+                    val outH = (srcH * ratio).toInt().coerceAtLeast(1)
+                    BufferedImage(outW, outH, BufferedImage.TYPE_INT_ARGB).also { scaled ->
+                        val g2d = scaled.createGraphics()
+                        try {
+                            g2d.setRenderingHint(
+                                RenderingHints.KEY_INTERPOLATION,
+                                RenderingHints.VALUE_INTERPOLATION_BICUBIC,
+                            )
+                            g2d.setRenderingHint(
+                                RenderingHints.KEY_RENDERING,
+                                RenderingHints.VALUE_RENDER_QUALITY,
+                            )
+                            g2d.drawImage(sourceImage, 0, 0, outW, outH, null)
+                        } finally {
+                            g2d.dispose()
+                        }
+                    }
+                }
+
+                val composeBitmap = rendered.toComposeImageBitmap()
+                if (rendered !== sourceImage) rendered.flush()
+                composeBitmap
+            } finally {
+                sourceImage.flush()
+            }
+        }.onFailure { error ->
+            logger.warn(TAG, "解码独立封面失败，自动回退宿主原始封面 ($coverFile)", error)
+        }.getOrNull()
+    }
+
+    @Synchronized
+    override fun close() {
+        installed.set(false)
+        uninstallHooks()
+        listCoverHookCount = 0
+        byteCoverHookCount = 0
+        hookMissLogBudget.set(0)
+        byteHitLogBudget.set(0)
+        listEntryLogBudgetByCategory.clear()
+        listHitLogBudgetByCategory.clear()
+        synchronized(bitmapCache) {
+            bitmapCache.clear()
+        }
+        synchronized(listThumbnailCache) {
+            listThumbnailCache.clear()
+        }
+        currentTrack = null
+        bumpLiveCoverRevisionOnUiThread()
+        invalidateHostCompositions()
+        refreshHostCurrentCover()
+        amllCompatBridge.close()
+        logger.info(TAG, "已释放全部主界面封面 Hook，恢复宿主原始封面显示逻辑")
+    }
+
+    private fun bumpLiveCoverRevisionOnUiThread() {
+        if (SwingUtilities.isEventDispatchThread()) {
+            liveCoverRevision++
+        } else {
+            SwingUtilities.invokeLater { liveCoverRevision++ }
+        }
+    }
+
+    private fun invalidateHostCompositions() {
+        val loader = hostClassLoader
+            ?: runCatching { WorkshopApi.instance.javaClass.classLoader }.getOrNull()
+            ?: return
+        runCatching {
+            val bridgeClass = Class.forName(
+                "com.xuncorp.voxzen.workshop.hooks.WorkshopHookBridge",
+                false,
+                loader,
+            )
+            val instance = bridgeClass.getField("INSTANCE").get(null)
+            val invalidate = bridgeClass.declaredMethods.firstOrNull { method ->
+                method.name.startsWith("invalidateExistingCompositions") && method.parameterCount == 0
+            } ?: return
+            invalidate.trySetAccessible()
+            invalidate.invoke(instance)
+            logger.debug(TAG, "已触发宿主 Compose 视图失效以立即同步封面状态")
+        }.onFailure { error ->
+            logger.debug(TAG, "宿主 Compose 失效入口不可用（将在下一次重组自动生效）: ${error.message}")
+        }
+    }
+
+    private fun uninstallHooks() {
+        handles.asReversed().forEach { handle ->
+            runCatching { handle.unhook() }
+                .onFailure { logger.warn(TAG, "释放 HookHandle 时出现非致命异常", it) }
+        }
+        handles.clear()
+    }
+
+    companion object {
+        private const val TAG = "CoverDisplayAdapter"
+        private const val ROLE_TRACK_ITEM = "TrackItem"
+        private const val DEFAULT_DECODE_SIZE = 1024
+        private const val MIN_DECODE_SIZE = 64
+        private const val MAX_DECODE_SIZE = 2048
+        private const val MIN_LIST_DECODE_SIZE = 160
+        private const val MAX_LIST_DECODE_SIZE = 512
+        private const val DEFAULT_TRACK_LIST_DECODE_SIZE = 160
+        private const val DEFAULT_ALBUM_DECODE_SIZE = 384
+        private const val MAX_BITMAP_CACHE = 24
+        private const val MAX_LIST_THUMBNAIL_CACHE = 128
+
+        internal const val DEFAULT_MASK_MODIFIER = 1 shl 3       // param index 3 -> 8
+        internal const val DEFAULT_MASK_CONTENT_SCALE = 1 shl 4  // param index 4 -> 16
+
+        private val PIXEL_DIMENSION_REGEX = Regex("px=(\\d+)")
+        private val BYPASS_COVER_HOOK = ThreadLocal<Boolean>()
+
+        fun normalizePathKey(path: String): String =
+            path.trim().replace('/', '\\').lowercase()
+
+        internal fun resolveModifier(rawModifier: ComposeModifier?, defaultMask: Int): ComposeModifier =
+            if ((defaultMask and DEFAULT_MASK_MODIFIER) != 0) {
+                ComposeModifier
+            } else {
+                rawModifier ?: ComposeModifier
+            }
+
+        internal fun resolveOriginalContentScale(rawContentScale: ContentScale?, defaultMask: Int): ContentScale =
+            if ((defaultMask and DEFAULT_MASK_CONTENT_SCALE) != 0) {
+                ContentScale.Fit
+            } else {
+                rawContentScale ?: ContentScale.Fit
+            }
+
+        internal fun resolveCustomContentScale(rawContentScale: ContentScale?, defaultMask: Int): ContentScale =
+            if ((defaultMask and DEFAULT_MASK_CONTENT_SCALE) != 0) {
+                ContentScale.Crop
+            } else {
+                rawContentScale ?: ContentScale.Crop
+            }
+
+        internal fun classifyCoverRenderCategory(defaultMask: Int): String =
+            if ((defaultMask and DEFAULT_MASK_CONTENT_SCALE) != 0) {
+                "TrackItem"
+            } else {
+                "AlbumOrDetail"
+            }
+
+        internal fun resolveRequestedDecodeSizePx(size: Any?, defaultMask: Int): Int {
+            val defaultSize = if ((defaultMask and DEFAULT_MASK_CONTENT_SCALE) != 0) {
+                DEFAULT_TRACK_LIST_DECODE_SIZE
+            } else {
+                DEFAULT_ALBUM_DECODE_SIZE
+            }
+            val text = runCatching { size?.toString() }.getOrNull() ?: return defaultSize
+            val maxPx = PIXEL_DIMENSION_REGEX.findAll(text)
+                .mapNotNull { it.groupValues.getOrNull(1)?.toIntOrNull() }
+                .maxOrNull()
+                ?: return defaultSize
+            return maxPx.coerceIn(MIN_LIST_DECODE_SIZE, MAX_LIST_DECODE_SIZE)
+        }
+    }
+}

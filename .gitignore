@@ -1,0 +1,21 @@
+# Gradle & Build outputs
+.gradle/
+.kotlin/
+build/
+out/
+
+# IDE & Local config
+.idea/
+*.iml
+local.properties
+
+# Local backups, logs, databases & internal worklogs (never publish to GitHub)
+.host-backup/
+*.log
+*.db
+*.db-wal
+*.db-shm
+CHANGELOG_AI.md
+DEEPSEEK_WORKLOG.md
+release-upload/
+.tools/
