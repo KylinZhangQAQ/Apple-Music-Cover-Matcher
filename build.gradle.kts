@@ -81,7 +81,7 @@ spmod {
     PluginName = "Apple Music Cover Matcher"
     PluginProvider = "AppleMusicCoverMatcher"
     PluginVersion = project.version.toString()
-    PluginDescription = "Apple Music cover matcher for Salt Player for Windows. High-quality album artwork management without modifying audio files."
+    PluginDescription = "Apple Music 高清封面匹配与管理插件"
     PluginOpenSourceUrl = "https://github.com/KylinZhangQAQ/apple-music-cover-matcher"
     PluginHasConfig = true
     PluginPermissions = listOf(
