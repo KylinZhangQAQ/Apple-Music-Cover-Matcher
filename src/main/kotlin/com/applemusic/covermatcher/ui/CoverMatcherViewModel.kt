@@ -71,6 +71,14 @@ data class PreviewSessionState(
         get() = candidates.getOrNull(currentIndex)
 }
 
+enum class AutoMatchResultFilter(val label: String) {
+    ALL("全部"),
+    PENDING("待确认"),
+    MATCHED("已匹配"),
+    UNMATCHED("未匹配"),
+    FAILED("异常"),
+}
+
 data class CacheOverviewStats(
     val storageStats: CoverFileStore.StorageStats = CoverFileStore.StorageStats(0, 0, 0, 0, 0, 0),
     val searchCacheBytes: Long = 0L,
@@ -104,6 +112,13 @@ class CoverMatcherViewModel(
 
     private val mutablePage = MutableStateFlow(WorkspacePage.HOME)
     val currentPage: StateFlow<WorkspacePage> = mutablePage.asStateFlow()
+
+    private val mutableAutoMatchFilter = MutableStateFlow(AutoMatchResultFilter.ALL)
+    val autoMatchFilter: StateFlow<AutoMatchResultFilter> = mutableAutoMatchFilter.asStateFlow()
+
+    fun setAutoMatchFilter(filter: AutoMatchResultFilter) {
+        mutableAutoMatchFilter.value = filter
+    }
 
     private val mutableThemePref = MutableStateFlow(ThemePreference.DARK)
     val themePreference: StateFlow<ThemePreference> = mutableThemePref.asStateFlow()

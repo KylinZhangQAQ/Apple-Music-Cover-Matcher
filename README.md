@@ -1,7 +1,7 @@
 # Apple Music Cover Matcher
 
-> 为 **Salt Player for Windows (SPW)** 打造的独立高清专辑封面匹配与管理插件。  
-> 本项目在 AI 的辅助下完成开发与维护。
+> **本项目由 AI 辅助制作，相关功能由 AI 参与开发和维护。**  
+> 为 **Salt Player for Windows (SPW)** 打造的独立高清专辑封面匹配与管理插件。
 
 通过 Apple Music 获取高质量专辑封面，支持全曲库自动匹配、单曲精准搜索、高清对比预览与独立封面库管理，在主播放页、底栏缩略图、歌曲列表与专辑页面中实时显示替换后的高清封面，同时保持原始音频文件零修改。
 
@@ -24,7 +24,7 @@
 
 1. 从本仓库的 [Releases](https://github.com/KylinZhangQAQ/apple-music-cover-matcher/releases) 下载最新 `.spmod` 插件包（或自行本地构建）。
 2. 打开 **Salt Player for Windows**（建议 `1.19.0` 及以上版本）。
-3. 进入 **设置 → 创意工坊 → 模组管理 → 导入**，选择 `apple-music-cover-matcher-1.0.0.spmod` 并启用。
+3. 进入 **设置 → 创意工坊 → 模组管理 → 导入**，选择 `apple-music-cover-matcher-1.0.1.spmod` 并启用。
 4. 按提示授予插件权限：
    - **曲库读取**：扫描本地歌曲信息与识别当前播放曲目（只读，不修改文件）。
    - **类变换**：在播放器主界面、列表及专辑页显示独立封面，并在顶部栏添加工作台快捷入口。
@@ -34,14 +34,24 @@
 
 ---
 
-## 推荐搭配插件
+## 使用前提与依赖
 
-以下两款插件均为独立项目，与本插件无强制依赖关系；推荐一同搭配使用，以获得更完整的歌词显示与播放视觉体验：
+- **系统**：Windows 10 / Windows 11（x64）。
+- **宿主**：Salt Player for Windows `1.19.0` 及以上（Microsoft Store 或 Steam 渠道）。
+- **网络**：匹配与下载封面时需要访问 Apple 官方公开目录服务与 `*.mzstatic.com`；已经下载的封面可离线显示。
+- **构建**：仅本地构建时需要 JDK 25+；普通用户下载 `.spmod` 无需安装 JDK。
+- **权限**：曲库读取、类变换为必需；快捷键权限可选。
 
-- **[AMLL into SPW](https://github.com/GaBoron/AMLL-into-SPW)**  
-  为 Salt Player for Windows 提供 Apple Music 风格的动态歌词体验。与本插件搭配使用时，可在设置页开启「AMLL 兼容模式」，让动态歌词播放页同步显示本插件获取的高清专辑封面。
+---
+
+## 致谢与推荐
+
+以下插件均为独立项目，与本项目**没有代码依赖或合作关系**；推荐一同使用以获得更完整的播放体验：
+
+- **优先推荐：[AMLL into SPW](https://github.com/GaBoron/AMLL-into-SPW)**  
+  从实际使用角度看，它能为 Salt Player for Windows 提供 Apple Music 风格的动态歌词与播放页视觉。与本插件搭配时，可在设置页开启「AMLL 兼容模式」，让动态歌词播放页同步显示本插件匹配到的高清专辑封面；一个负责歌词体验，一个负责封面匹配与管理，互补性最强。
 - **[SPW Lyrics](https://github.com/GaBoron/SPW-Lyrics)**  
-  为 Salt Player for Windows 提供多来源歌词搜索、匹配、逐字歌词、翻译与音译等功能，与本插件的专辑封面管理互补。
+  为 Salt Player for Windows 提供多来源歌词搜索、匹配、逐字歌词、翻译与音译，与本插件的专辑封面管理互补。
 
 想探索更多社区作品？欢迎访问 **[Salt Player 插件社区](https://github.com/topics/salt-player-plugins)**。
 
@@ -62,6 +72,39 @@
 
 ---
 
+## 常见问题
+
+### 封面已经应用，但列表/专辑页没有立即变化？
+
+主播放页与底栏缩略图会即时刷新；列表/专辑页缩略图经过宿主 Coil 缓存，个别情况下需要刷新页面或重启 Salt Player。插件不会修改音频文件，恢复映射即可回到原始封面。
+
+### CN 区搜索经常没有结果？
+
+Apple Music 各国家/地区曲库授权不同，公开 iTunes Search API 的中国区目录也不完整。可以切换到 JP/TW/HK，或在设置中配置 Apple Music Developer Token 使用 Catalog API。
+
+### 出现 HTTP 403 / 429 怎么办？
+
+这是 Apple 接口按 IP 限流，不是账号被拉黑。插件遇到 403 会暂停搜索 10 分钟，冷却期内不会继续请求；请等待风控解除，或更换网络出口。不要反复点击重试。
+
+### 插件启用后没有替换封面？
+
+确认已在 SPW「设置 → 创意工坊 → 模组管理」授予曲库读取和类变换权限，并打开「主播放界面独立封面覆盖开关」。可查看插件日志确认是否注册了 7 个 Hook。
+
+### 如何恢复所有原始封面？
+
+在「封面管理」中删除对应映射，或关闭插件；插件不会修改原始音频，关闭后会恢复宿主原始封面。
+
+---
+
+## 免责声明
+
+- 本项目是第三方开源插件，与 Salt Player、Apple Inc. 无隶属、授权或合作关系。
+- Apple Music、专辑封面及相关名称/商标归 Apple Inc. 及相应版权方所有；本项目仅按用户操作读取公开目录与封面，不提供音乐下载、破解或绕过版权保护的功能。
+- 插件只维护自己的封面数据库与图片目录，**不修改原始音频文件及其内嵌标签**；使用本插件产生的匹配结果与网络请求风险由使用者自行承担。
+- 本项目按 Apache License 2.0 提供，不附带任何明示或暗示担保。
+
+---
+
 ## 本地构建
 
 环境要求：**JDK 25+**
@@ -70,7 +113,7 @@
 .\gradlew.bat clean test plugin
 ```
 
-构建产物位于 `build/libs/apple-music-cover-matcher-1.0.0.spmod`。
+构建产物位于 `build/libs/apple-music-cover-matcher-1.0.1.spmod`。
 
 ---
 

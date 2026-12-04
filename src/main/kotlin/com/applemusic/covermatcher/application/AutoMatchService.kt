@@ -491,10 +491,33 @@ class AutoMatchService(
             }
             val winner = groupDecision.bestCandidate
 
+            // 若同专辑分组包含多首歌曲，且代表曲目以「歌曲名+艺术家」检索后未命中专辑一致的高/中可信封面，
+            // 则自动降级为逐首按「歌曲名+艺术家」独立匹配并写入单曲覆盖，避免错误连坐同组其他歌曲。
+            val shouldFallbackPerTrack = groupTracks.size > 1 && (
+                winner == null ||
+                    groupDecision.confidence == MatchConfidence.LOW ||
+                    groupDecision.confidence == MatchConfidence.UNMATCHED ||
+                    winner.score.hasAlbumConflict
+                )
+            if (shouldFallbackPerTrack) {
+                val perTrackRows = ArrayList<MatchRowItem>(groupTracks.size)
+                val perTrackErrors = ArrayList<String>()
+                for (singleTrack in groupTracks) {
+                    awaitWhilePaused()
+                    coroutineContext.ensureActive()
+                    val (singleRows, singleErr) = processAlbumOrTrackGroup(listOf(singleTrack))
+                    perTrackRows += singleRows
+                    if (singleErr != null) perTrackErrors += singleErr
+                }
+                return perTrackRows to perTrackErrors.firstOrNull()
+            }
+
             when {
                 groupDecision.confidence == MatchConfidence.HIGH && winner != null -> {
                     if (settings.autoApplyHighConfidence) {
-                        val targetScope = if (representative.identity.albumKey != null) {
+                        val targetScope = if (groupTracks.size > 1 && representative.identity.albumKey != null && !winner.score.hasAlbumConflict) {
+                            CoverScope.ALBUM_DEFAULT
+                        } else if (representative.identity.albumKey != null && !winner.score.hasAlbumConflict) {
                             CoverScope.ALBUM_DEFAULT
                         } else {
                             CoverScope.TRACK_OVERRIDE

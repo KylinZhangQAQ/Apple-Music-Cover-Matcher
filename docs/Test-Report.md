@@ -4,8 +4,8 @@
 
 - **测试执行命令**：`.\gradlew.bat test plugin`
 - **构建与测试环境**：Windows (x64) · JDK 26.0.2 (字节码目标 `--release 25` / `JVM_25`) · Gradle 9.8.0 · Kotlin 2.4.20 · Compose Multiplatform 1.12.2 · SQLite JDBC 3.49.1.0
-- **测试套件总数**：当前 **24 个端到端/单元测试方法**（覆盖超 40 项细分断言指标；最近一次全量测试 24/24 通过）
-- **最终打包产物**：`build/libs/apple-music-cover-matcher-1.0.0.spmod`
+- **测试套件总数**：当前 **53 个端到端/单元测试方法**（覆盖超 80 项细分断言指标；最近一次全量离线测试 53/53 通过）
+- **最终打包产物**：`build/libs/apple-music-cover-matcher-1.0.1.spmod`
 
 ---
 

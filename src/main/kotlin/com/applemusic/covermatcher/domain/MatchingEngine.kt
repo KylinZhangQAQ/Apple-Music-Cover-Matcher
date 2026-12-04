@@ -30,8 +30,8 @@ class MatchingEngine(
         val artistSim = computeArtistSimilarity(track, candidate)
         val artistScore100 = round2(artistSim * 100.0)
 
-        val hasLocalAlbum = track.album.isNotBlank()
-        val hasCandidateAlbum = candidate.albumName.isNotBlank()
+        val hasLocalAlbum = TextNormalizer.compact(track.album).isNotBlank()
+        val hasCandidateAlbum = TextNormalizer.compact(candidate.albumName).isNotBlank()
         val allCandidateAlbumNames = buildList {
             if (candidate.albumName.isNotBlank()) add(candidate.albumName)
             addAll(candidate.alternateAlbumNames.filter(String::isNotBlank))
@@ -67,21 +67,41 @@ class MatchingEngine(
         val yearEval = evaluateReleaseYear(track, candidate, versionEval.isRemasterOrAnniversary)
         val yearScore100 = yearEval.score?.let { round2(it * 100.0) }
 
-        // 五维动态加权（35% 专辑 + 30% 艺人 + 20% 曲目列表 + 10% 年份 + 5% 版本）
+        // 动态加权：
+        // - 单曲检索候选（含 trackName 且非整专多曲目列表模式）：以「歌曲名称 35% + 艺人 30% + 专辑参考 20% + 年份 10% + 版本 5%」为核心；
+        // - 专辑检索候选（无 trackName 或整专多曲目列表模式）：沿用「专辑 35% + 艺人 30% + 曲目列表 20% + 年份 10% + 版本 5%」。
+        val isSongMatchMode = !candidate.trackName.isNullOrBlank() &&
+            track.title.isNotBlank() &&
+            albumTracks.size <= 1
         val weightedParts = mutableListOf<Pair<Double, Double>>()
-        if (albumSim != null) weightedParts += albumSim to WEIGHT_ALBUM
-        weightedParts += artistSim to WEIGHT_ARTIST
-        if (effectiveTrackDim != null) weightedParts += effectiveTrackDim to WEIGHT_TRACK_LIST
-        if (yearEval.score != null) weightedParts += yearEval.score to WEIGHT_YEAR
-        weightedParts += versionEval.score to WEIGHT_VERSION
+        if (isSongMatchMode && effectiveTrackDim != null) {
+            if (albumSim != null) {
+                weightedParts += effectiveTrackDim to WEIGHT_SONG_TRACK
+                weightedParts += artistSim to WEIGHT_ARTIST
+                weightedParts += albumSim to WEIGHT_SONG_ALBUM_REF
+                if (yearEval.score != null) weightedParts += yearEval.score to WEIGHT_YEAR
+                weightedParts += versionEval.score to WEIGHT_VERSION
+            } else {
+                weightedParts += effectiveTrackDim to 0.46
+                weightedParts += artistSim to 0.39
+                if (yearEval.score != null) weightedParts += yearEval.score to 0.08
+                weightedParts += versionEval.score to 0.07
+            }
+        } else {
+            if (albumSim != null) weightedParts += albumSim to WEIGHT_ALBUM
+            weightedParts += artistSim to WEIGHT_ARTIST
+            if (effectiveTrackDim != null) weightedParts += effectiveTrackDim to WEIGHT_TRACK_LIST
+            if (yearEval.score != null) weightedParts += yearEval.score to WEIGHT_YEAR
+            weightedParts += versionEval.score to WEIGHT_VERSION
 
-        // 当缺失本地专辑名称时，适当抬升曲目维度权重以便单曲+歌手精准锁定专辑
-        if (albumSim == null && effectiveTrackDim != null) {
-            weightedParts.clear()
-            weightedParts += effectiveTrackDim to 0.46
-            weightedParts += artistSim to 0.39
-            if (yearEval.score != null) weightedParts += yearEval.score to 0.08
-            weightedParts += versionEval.score to 0.07
+            // 当缺失本地专辑名称时，适当抬升曲目维度权重以便单曲+歌手精准锁定专辑
+            if (albumSim == null && effectiveTrackDim != null) {
+                weightedParts.clear()
+                weightedParts += effectiveTrackDim to 0.46
+                weightedParts += artistSim to 0.39
+                if (yearEval.score != null) weightedParts += yearEval.score to 0.08
+                weightedParts += versionEval.score to 0.07
+            }
         }
 
         val weightSum = weightedParts.sumOf { it.second }.coerceAtLeast(0.0001)
@@ -118,12 +138,23 @@ class MatchingEngine(
         val albumConflict = hasLocalAlbum && albumSim != null &&
             albumSim < MIN_SAFE_ALBUM_SIMILARITY && !albumCoverMatch
 
+        // 安全门禁 4：同歌手不同歌曲防串判（歌曲名+艺术家检索模式下，曲名不符不得高置信自动应用）
+        val trackConflict = isSongMatchMode &&
+            !albumCoverMatch &&
+            trackEval.singleTrackSim != null &&
+            trackEval.singleTrackSim < MIN_SAFE_TRACK_SIMILARITY
+
         if (tributeConflict) {
             total = (total - 45.0).coerceAtMost(38.0)
             penalties += "翻唱/伴奏盘拦截(-45)"
         } else if (artistConflict) {
             total = (total - 35.0).coerceAtMost(45.0)
             penalties += "艺人冲突(-35)"
+        }
+
+        if (trackConflict) {
+            total = (total - 22.0).coerceAtMost(highConfidenceThreshold - 4.0)
+            penalties += "歌曲名称不符(-22)"
         }
 
         if (albumConflict) {
@@ -179,6 +210,7 @@ class MatchingEngine(
             artistConflict -> MatchConfidence.LOW
             finalTotal >= highConfidenceThreshold &&
                 !albumConflict &&
+                !trackConflict &&
                 !versionEval.severeConflict &&
                 !(versionEval.releaseTypeConflict && !albumCoverMatch) &&
                 !trackEval.trackListConflict &&
@@ -665,12 +697,15 @@ class MatchingEngine(
         const val DEFAULT_HIGH_THRESHOLD = 85.0
         const val DEFAULT_MEDIUM_THRESHOLD = 65.0
         private const val WEIGHT_ALBUM = 0.35
+        private const val WEIGHT_SONG_TRACK = 0.35
+        private const val WEIGHT_SONG_ALBUM_REF = 0.20
         private const val WEIGHT_ARTIST = 0.30
         private const val WEIGHT_TRACK_LIST = 0.20
         private const val WEIGHT_YEAR = 0.10
         private const val WEIGHT_VERSION = 0.05
         private const val MIN_SAFE_ARTIST_SIMILARITY = 0.62
         private const val MIN_SAFE_ALBUM_SIMILARITY = 0.65
+        private const val MIN_SAFE_TRACK_SIMILARITY = 0.45
 
         private val EDITION_BUCKET_TAGS = setOf(
             VersionTag.DELUXE,

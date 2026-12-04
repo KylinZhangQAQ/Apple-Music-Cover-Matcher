@@ -6,8 +6,26 @@ out/
 
 # IDE & Local config
 .idea/
+.vscode/
 *.iml
 local.properties
+
+# Secrets & local environment
+.env
+.env.*
+*.pem
+*.key
+*.p12
+secrets.properties
+LOCAL_DEV_ENV_AUDIT.md
+
+# OS / temporary files
+Thumbs.db
+Desktop.ini
+*.bak
+*.tmp
+*.orig
+*.rej
 
 # Local backups, logs, databases & internal worklogs (never publish to GitHub)
 .host-backup/

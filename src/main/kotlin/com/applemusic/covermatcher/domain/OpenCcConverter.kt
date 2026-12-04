@@ -110,6 +110,79 @@ object OpenCcConverter {
         buildFmmDict(merged)
     }
 
+    private val simpToTradDict: FmmDict by lazy {
+        val merged = HashMap<String, String>(8192)
+        // 基于已内置的 OpenCC TSCharacters / TSPhrases 反向构建轻量简→繁表（不新增外部依赖）
+        loadInto(merged, "/opencc/TSCharacters.txt", reverse = true)
+        loadInto(merged, "/opencc/TSPhrases.txt", reverse = true)
+        // 音乐元数据高频无歧义简→繁优先覆盖（避免一对多映射选到生僻异体字）
+        val musicPreferredTrad = mapOf(
+            "叶" to "葉",
+            "伦" to "倫",
+            "孙" to "孫",
+            "荣" to "榮",
+            "谦" to "謙",
+            "张" to "張",
+            "陈" to "陳",
+            "国" to "國",
+            "说" to "說",
+            "爱" to "愛",
+            "风" to "風",
+            "梦" to "夢",
+            "听" to "聽",
+            "声" to "聲",
+            "乐" to "樂",
+            "华" to "華",
+            "东" to "東",
+            "龙" to "龍",
+            "专" to "專",
+            "辑" to "輯",
+            "选" to "選",
+            "记" to "記",
+            "恋" to "戀",
+            "画" to "畫",
+            "电" to "電",
+            "词" to "詞",
+            "语" to "語",
+            "双" to "雙",
+            "节" to "節",
+            "无" to "無",
+            "与" to "與",
+            "为" to "為",
+            "红" to "紅",
+            "蓝" to "藍",
+            "绿" to "綠",
+            "远" to "遠",
+            "边" to "邊",
+            "后" to "後",
+            "发" to "發",
+            "台" to "台",
+            "里" to "裡",
+            "秘" to "秘",
+            "秘密" to "秘密",
+            "轩" to "軒",
+            "锋" to "鋒",
+            "颜" to "顏",
+            "宠" to "寵",
+            "绅" to "紳",
+            "萧" to "蕭",
+            "杰" to "杰",
+            "周杰伦" to "周杰倫",
+            "叶惠美" to "葉惠美",
+            "孙燕姿" to "孫燕姿",
+            "李荣浩" to "李榮浩",
+            "薛之谦" to "薛之謙",
+            "张国荣" to "張國榮",
+            "陈奕迅" to "陳奕迅",
+            "邓紫棋" to "鄧紫棋",
+            "林俊杰" to "林俊傑",
+            "谢霆锋" to "謝霆鋒",
+            "张敬轩" to "張敬軒",
+        )
+        merged.putAll(musicPreferredTrad)
+        buildFmmDict(merged)
+    }
+
     /**
      * 将任意简体、台湾繁体、香港繁体或混用中文文本归一化为标准简体中文（仅用于匹配计算）。
      */
@@ -117,6 +190,29 @@ object OpenCcConverter {
         if (input.isEmpty()) return input
         val standardized = variantToStandardDict.convert(input)
         return tradToSimpDict.convert(standardized)
+    }
+
+    /**
+     * 将输入文本转换为常见繁体中文（仅用于搜索阶段按需尝试繁体关键词，绝不修改原始元数据）。
+     */
+    fun toTraditional(input: String): String {
+        if (input.isEmpty()) return input
+        return simpToTradDict.convert(input)
+    }
+
+    /**
+     * 生成去重后的检索关键词变体列表（顺序：原词 -> 简体 -> 繁体），供搜索阶段按需回退尝试。
+     */
+    fun buildSearchKeywordVariants(keywords: String): List<String> {
+        val trimmed = keywords.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        val variants = LinkedHashSet<String>(3)
+        variants += trimmed
+        val simp = toSimplified(trimmed)
+        if (simp.isNotBlank()) variants += simp
+        val trad = toTraditional(trimmed)
+        if (trad.isNotBlank()) variants += trad
+        return variants.toList()
     }
 
     /**

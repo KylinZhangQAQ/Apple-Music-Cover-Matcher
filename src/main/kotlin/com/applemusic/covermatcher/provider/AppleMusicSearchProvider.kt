@@ -4,6 +4,7 @@ import com.applemusic.covermatcher.diagnostics.PluginLogger
 import com.applemusic.covermatcher.domain.AppleStorefront
 import com.applemusic.covermatcher.domain.LocalTrack
 import com.applemusic.covermatcher.domain.MatchCandidate
+import com.applemusic.covermatcher.domain.OpenCcConverter
 import com.applemusic.covermatcher.domain.TextNormalizer
 import com.applemusic.covermatcher.storage.SearchCache
 import kotlinx.coroutines.delay
@@ -162,11 +163,11 @@ class AppleMusicSearchProvider(
     var optionalDeveloperToken: String = ""
 
     /**
-     * 针对单首本地歌曲按多级优先级自动检索 Apple Music 封面候选列表：
-     * 1. 专辑名称 + 艺术家 (entity=album)
-     * 2. 歌曲名称 + 艺术家 (entity=song)
-     * 3. 歌曲名称 + 专辑名称 (entity=song)
-     * 4. 清洗版本噪音后的核心词 / 备选国家地区补充查询
+     * 针对单首本地歌曲按多级优先级自动检索 Apple Music 封面候选列表（以「歌曲名称 + 艺术家名称」为核心）：
+     * 1. 歌曲名称 + 艺术家 (entity=song)
+     * 2. 中文繁/简关键词变体补充检索 (entity=song，仅在首轮命中较少时触发)
+     * 3. 专辑名称 + 艺术家 (entity=album，作为无标题或结果不足时的兜底)
+     * 4. 备选国家地区 Storefront 跨区回退（优先 song，次选 album）
      */
     suspend fun searchForTrack(track: LocalTrack, limit: Int = 15): List<MatchCandidate> {
         coroutineContext.ensureActive()
@@ -174,64 +175,96 @@ class AppleMusicSearchProvider(
         val primaryCountry = storefronts.first().code
         val results = ArrayList<MatchCandidate>(limit * 2)
 
-        val cleanAlbum = TextNormalizer.stripEditionNoiseForAlbumKey(track.album).ifBlank { track.album.trim() }
-        val primaryArtist = track.primaryArtist.trim()
         val cleanTitle = track.title.trim()
+        val primaryArtist = track.primaryArtist.trim()
+        val cleanAlbum = TextNormalizer.stripEditionNoiseForAlbumKey(track.album).ifBlank { track.album.trim() }
 
-        // 优先级 1：专辑名称 + 艺术家
-        if (cleanAlbum.isNotBlank() && primaryArtist.isNotBlank()) {
+        // 优先级 1：歌曲名称 + 艺术家 (entity=song)
+        if (cleanTitle.isNotBlank() && primaryArtist.isNotBlank()) {
+            val primaryKeywords = "$cleanTitle $primaryArtist"
             results += queryEndpoint(
-                keywords = "$cleanAlbum $primaryArtist",
-                entity = "album",
-                country = primaryCountry,
-                limit = limit,
-                strategyTag = "album+artist",
-            )
-        }
-
-        // 优先级 2：歌曲名称 + 艺术家（若尚未找到足够高置信候选或无专辑信息）
-        if (cleanTitle.isNotBlank() && primaryArtist.isNotBlank() && results.size < 5) {
-            results += queryEndpoint(
-                keywords = "$cleanTitle $primaryArtist",
+                keywords = primaryKeywords,
                 entity = "song",
                 country = primaryCountry,
                 limit = limit,
                 strategyTag = "track+artist",
             )
+
+            // 优先级 2：若为中文曲目且首轮命中较少，尝试繁/简变体关键词再检索一次
+            if (results.size < 3 && TextNormalizer.containsCjk(primaryKeywords)) {
+                val variantKeywords = pickPreferredScriptVariant(primaryKeywords, primaryCountry)
+                if (variantKeywords != null) {
+                    coroutineContext.ensureActive()
+                    results += queryEndpoint(
+                        keywords = variantKeywords,
+                        entity = "song",
+                        country = primaryCountry,
+                        limit = limit,
+                        strategyTag = "track+artist-script-variant",
+                    )
+                }
+            }
         }
 
-        // 优先级 3：歌曲名称 + 专辑信息
+        // 优先级 3：兜底——无歌曲标题或前两步命中不足时，补充「专辑名称 + 艺术家」或「歌曲名称 + 专辑名称」
+        if (cleanAlbum.isNotBlank() && primaryArtist.isNotBlank() && (cleanTitle.isBlank() || results.size < 3)) {
+            coroutineContext.ensureActive()
+            results += queryEndpoint(
+                keywords = "$cleanAlbum $primaryArtist",
+                entity = "album",
+                country = primaryCountry,
+                limit = limit,
+                strategyTag = "album+artist-fallback",
+            )
+        }
+
         if (cleanTitle.isNotBlank() && cleanAlbum.isNotBlank() && results.isEmpty()) {
+            coroutineContext.ensureActive()
             results += queryEndpoint(
                 keywords = "$cleanTitle $cleanAlbum",
                 entity = "song",
                 country = primaryCountry,
                 limit = limit,
-                strategyTag = "track+album",
+                strategyTag = "track+album-fallback",
             )
         }
 
-        // 优先级 4：单字段或备选地区 Storefront 回退（处理中英文跨区发行专辑）
+        // 优先级 4：备选地区 Storefront 回退（优先按歌曲名 + 艺术家跨区检索）
         if (results.isEmpty()) {
+            val useSong = cleanTitle.isNotBlank()
             val fallbackKeyword = when {
-                cleanAlbum.isNotBlank() -> listOf(cleanAlbum, primaryArtist)
-                else -> listOf(cleanTitle, primaryArtist)
+                useSong -> listOf(cleanTitle, primaryArtist)
+                else -> listOf(cleanAlbum, primaryArtist)
             }.filter(String::isNotBlank)
                 .joinToString(" ")
+            val fallbackEntity = if (useSong) "song" else "album"
             if (fallbackKeyword.isNotBlank()) {
                 for (fallbackStorefront in storefronts.drop(1)) {
                     coroutineContext.ensureActive()
                     val fallbackHits = queryEndpoint(
                         keywords = fallbackKeyword,
-                        entity = if (cleanAlbum.isNotBlank()) "album" else "song",
+                        entity = fallbackEntity,
                         country = fallbackStorefront.code,
                         limit = limit,
                         strategyTag = "fallback-${fallbackStorefront.code}",
                     )
-                    // 不因第一个非空地区提前停止：中文原声带常只在 JP 有正确条目，
-                    // 而 TW/HK 可能是群星编译盘，必须把多个地区结果合并交给评分引擎。
                     if (fallbackHits.isNotEmpty()) {
                         results += fallbackHits
+                    } else if (TextNormalizer.containsCjk(fallbackKeyword)) {
+                        val variant = pickPreferredScriptVariant(fallbackKeyword, fallbackStorefront.code)
+                        if (variant != null) {
+                            coroutineContext.ensureActive()
+                            val variantHits = queryEndpoint(
+                                keywords = variant,
+                                entity = fallbackEntity,
+                                country = fallbackStorefront.code,
+                                limit = limit,
+                                strategyTag = "fallback-${fallbackStorefront.code}-variant",
+                            )
+                            if (variantHits.isNotEmpty()) {
+                                results += variantHits
+                            }
+                        }
                     }
                 }
             }
@@ -242,7 +275,7 @@ class AppleMusicSearchProvider(
 
     /**
      * 当主地区（例如 US）未命中高可信结果时，按曲目语种补充检索其他 Apple Music 地区（CN / TW / HK / JP），
-     * 供 MatchingEngine 进行跨地区同专辑聚合与多维度重评。
+     * 优先使用「歌曲名称 + 艺术家名称」(entity=song)，并在港台区按需尝试繁体变体关键词。
      */
     suspend fun searchAdditionalStorefrontsForTrack(
         track: LocalTrack,
@@ -255,17 +288,18 @@ class AppleMusicSearchProvider(
             .filterNot { it.code.uppercase() in queriedUpper }
         if (extraStorefronts.isEmpty()) return emptyList()
 
-        val cleanAlbum = TextNormalizer.stripEditionNoiseForAlbumKey(track.album).ifBlank { track.album.trim() }
-        val primaryArtist = track.primaryArtist.trim()
         val cleanTitle = track.title.trim()
+        val primaryArtist = track.primaryArtist.trim()
+        val cleanAlbum = TextNormalizer.stripEditionNoiseForAlbumKey(track.album).ifBlank { track.album.trim() }
+        val useSong = cleanTitle.isNotBlank()
         val fallbackKeyword = when {
-            cleanAlbum.isNotBlank() -> listOf(cleanAlbum, primaryArtist)
-            else -> listOf(cleanTitle, primaryArtist)
+            useSong -> listOf(cleanTitle, primaryArtist)
+            else -> listOf(cleanAlbum, primaryArtist)
         }.filter(String::isNotBlank)
             .joinToString(" ")
         if (fallbackKeyword.isBlank()) return emptyList()
 
-        val entity = if (cleanAlbum.isNotBlank()) "album" else "song"
+        val entity = if (useSong) "song" else "album"
         val extraResults = ArrayList<MatchCandidate>(limit * extraStorefronts.size)
         for (storefront in extraStorefronts) {
             coroutineContext.ensureActive()
@@ -282,6 +316,23 @@ class AppleMusicSearchProvider(
             }.getOrDefault(emptyList())
             if (hits.isNotEmpty()) {
                 extraResults += hits
+            } else if (TextNormalizer.containsCjk(fallbackKeyword)) {
+                val variant = pickPreferredScriptVariant(fallbackKeyword, storefront.code)
+                if (variant != null) {
+                    coroutineContext.ensureActive()
+                    val variantHits = runCatching {
+                        queryEndpoint(
+                            keywords = variant,
+                            entity = entity,
+                            country = storefront.code,
+                            limit = limit,
+                            strategyTag = "cross-region-${storefront.code}-variant",
+                        )
+                    }.getOrDefault(emptyList())
+                    if (variantHits.isNotEmpty()) {
+                        extraResults += variantHits
+                    }
+                }
             }
         }
         return extraResults
@@ -290,7 +341,7 @@ class AppleMusicSearchProvider(
     }
 
     /**
-     * 手动自定义关键词搜索（同时检索专辑与单曲封面，供用户在单曲匹配页自由挑选）。
+     * 手动自定义关键词搜索（优先检索单曲再补充专辑封面，供用户在单曲匹配页自由挑选）。
      */
     suspend fun searchManual(
         keywords: String,
@@ -301,14 +352,6 @@ class AppleMusicSearchProvider(
         if (trimmed.isEmpty()) return emptyList()
         coroutineContext.ensureActive()
 
-        val albums = queryEndpoint(
-            keywords = trimmed,
-            entity = "album",
-            country = storefront.code,
-            limit = limit,
-            strategyTag = "manual-album",
-        )
-        coroutineContext.ensureActive()
         val songs = queryEndpoint(
             keywords = trimmed,
             entity = "song",
@@ -316,9 +359,30 @@ class AppleMusicSearchProvider(
             limit = limit,
             strategyTag = "manual-song",
         )
-        return (albums + songs)
+        coroutineContext.ensureActive()
+        val albums = queryEndpoint(
+            keywords = trimmed,
+            entity = "album",
+            country = storefront.code,
+            limit = limit,
+            strategyTag = "manual-album",
+        )
+        return (songs + albums)
             .distinctBy { it.appleAlbumId.ifBlank { "${it.albumName}|${it.artistName}" } }
             .take(limit)
+    }
+
+    private fun pickPreferredScriptVariant(keywords: String, countryCode: String): String? {
+        val variants = OpenCcConverter.buildSearchKeywordVariants(keywords)
+        if (variants.size <= 1) return null
+        val upper = countryCode.uppercase()
+        val trad = OpenCcConverter.toTraditional(keywords)
+        val simp = OpenCcConverter.toSimplified(keywords)
+        return when {
+            upper in setOf("TW", "HK") && trad != keywords -> trad
+            upper == "CN" && simp != keywords -> simp
+            else -> variants.firstOrNull { it != keywords }
+        }
     }
 
     private fun selectStorefrontsFor(track: LocalTrack): List<AppleStorefront> {
@@ -354,7 +418,7 @@ class AppleMusicSearchProvider(
     ): List<MatchCandidate> {
         val token = optionalDeveloperToken.trim()
         val mode = if (token.isNotEmpty()) "catalog" else "itunes"
-        val cacheKey = "$mode|$country|$entity|${limit.coerceIn(1, 50)}|${keywords.trim().lowercase()}"
+        val cacheKey = "v2|$mode|$country|$entity|${limit.coerceIn(1, 50)}|${keywords.trim().lowercase()}"
 
         searchCache?.get(cacheKey)?.let { cached ->
             return cached.map { it.copy(queryStrategy = strategyTag) }

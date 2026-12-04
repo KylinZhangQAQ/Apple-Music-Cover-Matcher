@@ -33,10 +33,10 @@ class ManualSearchService(
     )
 
     fun defaultQueryFor(track: LocalTrack): String =
-        listOf(track.album.takeIf(String::isNotBlank) ?: track.title, track.primaryArtist)
+        listOf(track.title.takeIf(String::isNotBlank) ?: track.album, track.primaryArtist)
             .filter(String::isNotBlank)
             .joinToString(" ")
-            .ifBlank { track.title }
+            .ifBlank { track.album.ifBlank { track.title } }
 
     suspend fun searchCandidates(
         targetTrack: LocalTrack?,

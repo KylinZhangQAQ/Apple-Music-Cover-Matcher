@@ -44,6 +44,7 @@ import androidx.compose.ui.unit.sp
 import com.applemusic.covermatcher.application.AutoMatchService
 import com.applemusic.covermatcher.application.AutoMatchService.ItemApplyState
 import com.applemusic.covermatcher.application.AutoMatchService.TaskPhase
+import com.applemusic.covermatcher.ui.AutoMatchResultFilter
 import com.applemusic.covermatcher.ui.CoverMatcherViewModel
 import com.applemusic.covermatcher.ui.components.ActionButton
 import com.applemusic.covermatcher.ui.components.AsyncCoverBox
@@ -56,14 +57,6 @@ import com.applemusic.covermatcher.ui.theme.AppPalette
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 
-private enum class AutoResultFilter(val label: String) {
-    ALL("全部"),
-    PENDING("待确认"),
-    MATCHED("已匹配"),
-    UNMATCHED("未匹配"),
-    FAILED("异常"),
-}
-
 /**
  * 页面二：自动匹配中心。
  *
@@ -72,20 +65,20 @@ private enum class AutoResultFilter(val label: String) {
 @Composable
 fun AutoMatchPage(viewModel: CoverMatcherViewModel) {
     val taskState by viewModel.autoMatchService.state.collectAsState()
-    var activeFilter by remember { mutableStateOf(AutoResultFilter.ALL) }
+    val activeFilter by viewModel.autoMatchFilter.collectAsState()
     var showErrorLogs by remember { mutableStateOf(false) }
 
     val filteredItems = remember(taskState.items, activeFilter) {
         when (activeFilter) {
-            AutoResultFilter.ALL -> taskState.items
-            AutoResultFilter.PENDING -> taskState.items.filter {
+            AutoMatchResultFilter.ALL -> taskState.items
+            AutoMatchResultFilter.PENDING -> taskState.items.filter {
                 it.state == ItemApplyState.PENDING_CONFIRM || it.state == ItemApplyState.HIGH_READY
             }
-            AutoResultFilter.MATCHED -> taskState.items.filter {
+            AutoMatchResultFilter.MATCHED -> taskState.items.filter {
                 it.state == ItemApplyState.AUTO_APPLIED || it.state == ItemApplyState.ALREADY_MAPPED
             }
-            AutoResultFilter.UNMATCHED -> taskState.items.filter { it.state == ItemApplyState.UNMATCHED }
-            AutoResultFilter.FAILED -> taskState.items.filter { it.state == ItemApplyState.FAILED }
+            AutoMatchResultFilter.UNMATCHED -> taskState.items.filter { it.state == ItemApplyState.UNMATCHED }
+            AutoMatchResultFilter.FAILED -> taskState.items.filter { it.state == ItemApplyState.FAILED }
         }
     }
 
@@ -187,7 +180,7 @@ fun AutoMatchPage(viewModel: CoverMatcherViewModel) {
                     if (compactBar) {
                         AutoMatchFilterChips(
                             activeFilter = activeFilter,
-                            onSelect = { activeFilter = it },
+                            onSelect = { viewModel.setAutoMatchFilter(it) },
                             modifier = Modifier.fillMaxWidth(),
                         )
                         AutoMatchBatchActions(
@@ -204,7 +197,7 @@ fun AutoMatchPage(viewModel: CoverMatcherViewModel) {
                         ) {
                             AutoMatchFilterChips(
                                 activeFilter = activeFilter,
-                                onSelect = { activeFilter = it },
+                                onSelect = { viewModel.setAutoMatchFilter(it) },
                             )
                             AutoMatchBatchActions(
                                 viewModel = viewModel,
@@ -307,8 +300,8 @@ private fun AutoMatchTaskActions(
 
 @Composable
 private fun AutoMatchFilterChips(
-    activeFilter: AutoResultFilter,
-    onSelect: (AutoResultFilter) -> Unit,
+    activeFilter: AutoMatchResultFilter,
+    onSelect: (AutoMatchResultFilter) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     FlowRow(
@@ -316,7 +309,7 @@ private fun AutoMatchFilterChips(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        AutoResultFilter.entries.forEach { filter ->
+        AutoMatchResultFilter.entries.forEach { filter ->
             FilterChipPill(
                 text = filter.label,
                 selected = activeFilter == filter,
