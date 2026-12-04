@@ -13,7 +13,7 @@
 1. 打开 **Salt Player for Windows**。
 2. 点击左下角或顶部菜单进入 **设置 → 创意工坊 (Workshop) → 模组管理**。
 3. 点击 **本地导入 (Import)**，选择构建产物目录中的文件：
-   `build/libs/apple-music-cover-matcher-1.0.1.spmod`
+   `build/libs/apple-music-cover-matcher-1.0.2.spmod`
 4. 在模组列表中找到 **Apple Music Cover Matcher**，打开启用开关。
 5. 点击该模组的 **权限设置**，确认开启以下权限：
    - **曲库读取 (`LIBRARY_READ`)**：必选，用于读取本地曲库歌曲名、艺术家、专辑与当前播放曲目（只读，绝不修改文件）。

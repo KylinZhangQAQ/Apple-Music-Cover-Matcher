@@ -561,7 +561,7 @@ class SpwCoverDisplayAdapter(
         amllCompatBridge.onCoverStateChanged(
             trackId = currentTrack?.id,
             songPath = currentTrack?.path,
-            clearAllCache = true,
+            clearAllCache = false,
             overrideActive = overrideEnabled.get() && installed.get(),
             reason = "library-mappings-synced",
         )

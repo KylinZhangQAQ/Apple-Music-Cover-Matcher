@@ -13,10 +13,13 @@ import java.lang.reflect.Method
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.LinkedHashMap
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.IIOImage
 import javax.imageio.ImageIO
 import javax.imageio.ImageWriteParam
@@ -55,6 +58,14 @@ class AmllCompatBridge(
 
     private val enabled = AtomicBoolean(false)
     private val injectedIntoAmll = AtomicBoolean(false)
+    private val syncGeneration = AtomicLong(0L)
+    private val pendingSettleLock = Any()
+    private val pendingSettleFutures = ArrayList<ScheduledFuture<*>>(4)
+    private val injectedColorsByTrackId = object : LinkedHashMap<String, Any>(32, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Any>?): Boolean =
+            size > MAX_INJECTED_TRACK_REFS
+    }
+    private val bridgePendingFutures = LinkedHashMap<String, CompletableFuture<Any?>>()
 
     @Volatile
     private var worker: ScheduledExecutorService? = null
@@ -82,6 +93,14 @@ class AmllCompatBridge(
             return
         }
         ensureWorkerStarted()
+        // 后台预热 ImageIO JPEG 编码器注册表，缩短冷启动首次切歌解码耗时
+        if (asyncDispatch) {
+            runCatching {
+                worker?.execute {
+                    runCatching { ImageIO.getImageWritersByFormatName("jpeg") }
+                }
+            }
+        }
         logger.info(TAG, "AMLL 兼容模式已启用")
         lastReloadSummary = "已开启，正在同步"
         if (overrideActive) {
@@ -104,7 +123,11 @@ class AmllCompatBridge(
         if (!enabled.compareAndSet(true, false)) {
             return
         }
+        val gen = syncGeneration.incrementAndGet()
+        cancelPendingSettles()
+        completeAndClearBridgePendingFutures(null)
         clearNormalizedCache()
+        clearInjectedTrackRefs()
         val wasInjected = injectedIntoAmll.getAndSet(false)
         if (wasInjected) {
             runSyncInternal(
@@ -113,6 +136,7 @@ class AmllCompatBridge(
                 clearAllCache = true,
                 injectCover = false,
                 reason = "disable-restore",
+                expectedGeneration = gen,
             )
         }
         shutdownWorker()
@@ -133,6 +157,12 @@ class AmllCompatBridge(
         if (!enabled.get()) return
         if (clearAllCache) {
             clearNormalizedCache()
+        }
+        // 切歌瞬间同步占位 AMLL CoverPaletteReader.pending[trackId]（零磁盘/图像 I/O，<0.2ms）：
+        // 让紧随其后的 AMLL covers.load(trackId) 复用该未完成 Future 并原生保持 artworkLoading=true，
+        // 避免冷启动解码期间落入 null 暗色中间态而破坏上一首到新曲目的 1.8s 背景渐变动画。
+        if (overrideActive && !clearAllCache && reason == "track-changed" && !trackId.isNullOrBlank()) {
+            primePendingFutureIfMapped(trackId, songPath)
         }
         dispatchSync(
             trackId = trackId,
@@ -217,6 +247,19 @@ class AmllCompatBridge(
         }
     }
 
+    private fun clearInjectedTrackRefs() {
+        synchronized(injectedColorsByTrackId) {
+            injectedColorsByTrackId.clear()
+        }
+    }
+
+    private fun cancelPendingSettles() {
+        synchronized(pendingSettleLock) {
+            pendingSettleFutures.forEach { future -> runCatching { future.cancel(false) } }
+            pendingSettleFutures.clear()
+        }
+    }
+
     private fun dispatchSync(
         trackId: String?,
         songPath: String?,
@@ -224,8 +267,13 @@ class AmllCompatBridge(
         injectCover: Boolean,
         reason: String,
     ) {
+        val gen = syncGeneration.incrementAndGet()
+        cancelPendingSettles()
+        if (clearAllCache) {
+            clearInjectedTrackRefs()
+        }
         if (!asyncDispatch) {
-            runSyncInternal(trackId, songPath, clearAllCache, injectCover, reason)
+            runSyncInternal(trackId, songPath, clearAllCache, injectCover, reason, expectedGeneration = gen)
             return
         }
         val executor = worker ?: run {
@@ -233,33 +281,40 @@ class AmllCompatBridge(
             worker
         }
         if (executor == null || executor.isShutdown) {
-            runSyncInternal(trackId, songPath, clearAllCache, injectCover, reason)
+            runSyncInternal(trackId, songPath, clearAllCache, injectCover, reason, expectedGeneration = gen)
             return
         }
         runCatching {
             executor.execute {
-                if (enabled.get()) {
-                    runSyncInternal(trackId, songPath, clearAllCache, injectCover, reason)
+                if (enabled.get() && syncGeneration.get() == gen) {
+                    runSyncInternal(trackId, songPath, clearAllCache, injectCover, reason, expectedGeneration = gen)
                 }
             }
-            // 启动或切歌时 AMLL 的 onTrackChanged 可能晚几十毫秒到达；
-            // 若首次同步时尚未选中曲目，150ms 后补一次轻量校验，确保零竞态。
+            // 切歌或启用时 AMLL 的 onTrackChanged / CoverPaletteReader.load 可能晚于本插件到达；
+            // 采用两段式可取消兜底校验（150ms + 450ms），且绑定代际令牌 gen，快速切歌时自动取消旧任务。
             if (injectCover && (reason == "track-changed" || reason == "enable")) {
-                executor.schedule(
-                    {
-                        if (enabled.get()) {
-                            runSyncInternal(
-                                trackId = trackId,
-                                songPath = songPath,
-                                clearAllCache = false,
-                                injectCover = true,
-                                reason = "$reason-settle",
-                            )
-                        }
-                    },
-                    250L,
-                    TimeUnit.MILLISECONDS,
-                )
+                val delays = longArrayOf(SETTLE_DELAY_FAST_MS, SETTLE_DELAY_SLOW_MS)
+                synchronized(pendingSettleLock) {
+                    for (delayMs in delays) {
+                        val future = executor.schedule(
+                            {
+                                if (enabled.get() && syncGeneration.get() == gen) {
+                                    runSyncInternal(
+                                        trackId = trackId,
+                                        songPath = songPath,
+                                        clearAllCache = false,
+                                        injectCover = true,
+                                        reason = "$reason-settle-${delayMs}ms",
+                                        expectedGeneration = gen,
+                                    )
+                                }
+                            },
+                            delayMs,
+                            TimeUnit.MILLISECONDS,
+                        )
+                        pendingSettleFutures += future
+                    }
+                }
             }
         }
     }
@@ -336,7 +391,9 @@ class AmllCompatBridge(
         clearAllCache: Boolean,
         injectCover: Boolean,
         reason: String,
+        expectedGeneration: Long,
     ) {
+        if (syncGeneration.get() != expectedGeneration) return
         val runtime = runCatching { runtimeResolver() }.getOrNull()
         if (runtime == null) {
             lastReloadSummary = "未检测到运行中的 AMLL 插件（已安全跳过）"
@@ -356,71 +413,141 @@ class AmllCompatBridge(
             val selectedMedia = readFieldValue(runtime, runtimeClass, "selectedMedia")
                 ?: invokeNoArgMethod(runtime, runtimeClass, "currentMediaItem")
 
-            val effectiveTrackId = extractMediaProp(selectedMedia, "getId")
-                ?.takeIf(String::isNotBlank)
-                ?: trackId?.takeIf(String::isNotBlank)
-            val effectiveSongPath = extractMediaProp(selectedMedia, "getPath")
-                ?.takeIf(String::isNotBlank)
-                ?: songPath?.takeIf(String::isNotBlank)
+            val selectedMediaId = extractMediaProp(selectedMedia, "getId")?.takeIf(String::isNotBlank)
+            val selectedMediaPath = extractMediaProp(selectedMedia, "getPath")?.takeIf(String::isNotBlank)
 
-            // 去重保护：短时间内连续触发的 track-changed / settle，若当前曲目已在 AMLL 缓存且 presentation.artwork 非空，跳过重复解码
+            // 切歌事件传入的 trackId/songPath 为权威目标曲目（AMLL 的 selectedMedia 可能滞后 1~100ms）；
+            // 仅当调用方未传入 trackId 时才回退读取 AMLL 当前 selectedMedia。
+            val effectiveTrackId = trackId?.takeIf(String::isNotBlank) ?: selectedMediaId
+            val effectiveSongPath = songPath?.takeIf(String::isNotBlank) ?: selectedMediaPath
+            val selectedMediaMatchesTarget = selectedMediaId == null ||
+                effectiveTrackId == null ||
+                selectedMediaId == effectiveTrackId
+
+            val isSettlePass = reason.contains("-settle")
+            val presState = inspectPresentationState(runtime, runtimeClass)
+
+            // 精准去重保护：仅当 AMLL selectedMedia 已对齐目标曲目、展示状态为 artwork=ready 且非 loading、
+            // 且 AMLL 缓存中仍持有本插件注入的有效 Colors 引用时，才跳过重复解码与重载。
             if (!clearAllCache && injectCover &&
-                (reason == "track-changed" || reason.endsWith("-settle")) &&
+                (reason == "track-changed" || isSettlePass) &&
+                selectedMediaMatchesTarget &&
                 coversReader != null && effectiveTrackId != null
             ) {
-                val presCheck = inspectPresentationSummary(runtime, runtimeClass)
-                if (presCheck.contains("artwork=ready") && hasNonNullCacheEntry(coversReader, effectiveTrackId)) {
+                if (presState.hasArtwork && !presState.loading && hasExpectedInjectedCacheEntry(coversReader, effectiveTrackId)) {
                     return
                 }
             }
 
+            if (syncGeneration.get() != expectedGeneration) return
+
             var evictedCount = 0
             var injectedColors = false
+            var resolvedColorsForApply: Any? = null
+            var deliveredViaNativePending = false
             if (coversReader != null) {
                 if (clearAllCache) {
-                    evictedCount = evictCoverPaletteCache(coversReader, effectiveTrackId, clearAll = true)
+                    evictedCount = evictCoverPaletteCache(coversReader, effectiveTrackId, clearAll = true, removePending = true)
+                    clearInjectedTrackRefs()
+                    completeAndClearBridgePendingFutures(null)
                 }
                 if (injectCover && effectiveTrackId != null) {
                     val coverFile = runCatching {
                         coverPathResolver(effectiveTrackId, effectiveSongPath)
                     }.getOrNull()
                     if (coverFile != null && Files.isRegularFile(coverFile)) {
-                        val bytes = loadAmllFriendlyCoverBytes(coverFile)
-                            ?: runCatching { Files.readAllBytes(coverFile) }.getOrNull()
-                        if (bytes != null && bytes.isNotEmpty()) {
-                            val decodedColors = decodeWithAmllReader(coversReader, bytes)
-                            if (decodedColors != null) {
-                                putDecodedColorsIntoAmllCache(coversReader, effectiveTrackId, decodedColors)
-                                injectedColors = true
-                                injectedIntoAmll.set(true)
+                        val reusedColors = synchronized(injectedColorsByTrackId) {
+                            injectedColorsByTrackId[effectiveTrackId]
+                        }
+                        val decodedColors = if (!clearAllCache && reusedColors != null) {
+                            reusedColors
+                        } else {
+                            val bytes = loadAmllFriendlyCoverBytes(coverFile)
+                                ?: runCatching { Files.readAllBytes(coverFile) }.getOrNull()
+                            if (bytes != null && bytes.isNotEmpty()) {
+                                decodeWithAmllReader(coversReader, bytes)
+                            } else {
+                                null
                             }
                         }
+                        if (syncGeneration.get() != expectedGeneration) {
+                            completeBridgePendingFuture(coversReader, effectiveTrackId, decodedColors)
+                            return
+                        }
+                        if (decodedColors != null) {
+                            deliveredViaNativePending = putDecodedColorsIntoAmllCache(
+                                coversReader = coversReader,
+                                trackId = effectiveTrackId,
+                                colors = decodedColors,
+                            )
+                            synchronized(injectedColorsByTrackId) {
+                                injectedColorsByTrackId[effectiveTrackId] = decodedColors
+                            }
+                            resolvedColorsForApply = decodedColors
+                            injectedColors = true
+                            injectedIntoAmll.set(true)
+                        } else {
+                            // 解码失败时务必安全完成占位 Future，防止 AMLL 长期停留在 artworkLoading=true
+                            completeBridgePendingFuture(coversReader, effectiveTrackId, null)
+                        }
                     } else if (!clearAllCache) {
-                        // 当前曲目无替换封面：确保不会残留旧的 null/替换缓存
-                        evictedCount = evictCoverPaletteCache(coversReader, effectiveTrackId, clearAll = false)
+                        completeBridgePendingFuture(coversReader, effectiveTrackId, null)
+                        // 当前曲目无替换封面：仅清理曾由本插件注入过的旧条目；绝不删除 AMLL 正在加载原生封面的 pending 任务。
+                        val wasPreviouslyInjected = synchronized(injectedColorsByTrackId) {
+                            injectedColorsByTrackId.remove(effectiveTrackId) != null
+                        }
+                        if (wasPreviouslyInjected) {
+                            evictedCount = evictCoverPaletteCache(
+                                coversReader = coversReader,
+                                trackId = effectiveTrackId,
+                                clearAll = false,
+                                removePending = !presState.loading,
+                            )
+                        }
                     }
                 } else if (!injectCover && !clearAllCache) {
-                    evictedCount = evictCoverPaletteCache(coversReader, effectiveTrackId, clearAll = true)
+                    evictedCount = evictCoverPaletteCache(coversReader, effectiveTrackId, clearAll = true, removePending = true)
+                    clearInjectedTrackRefs()
+                    completeAndClearBridgePendingFutures(null)
                 }
             }
 
+            if (syncGeneration.get() != expectedGeneration) return
+
             var reloadScheduled = false
-            if (selectedMedia != null && (injectedColors || evictedCount > 0 || !injectCover || clearAllCache)) {
-                reloadScheduled = scheduleAmllSelectReload(runtime, runtimeClass, selectedMedia)
+            // 若 AMLL 已挂载到本插件占位的 pending Future，完成该 Future 已直接触发 AMLL 原生 applyCover 与背景渐变动画；
+            // 仅当未走原生 pending 通道（或需要强制刷新/还原）且 selectedMedia 已对齐目标曲目时，再主动调度 applyCover / select。
+            val shouldReloadSelected = selectedMedia != null && selectedMediaMatchesTarget && (
+                (injectedColors && !deliveredViaNativePending && (!presState.hasArtwork || presState.loading || !isSettlePass)) ||
+                    evictedCount > 0 ||
+                    !injectCover ||
+                    clearAllCache
+                )
+            if (shouldReloadSelected) {
+                reloadScheduled = if (injectedColors && resolvedColorsForApply != null && effectiveTrackId != null && !clearAllCache) {
+                    scheduleAmllCoverApply(runtime, runtimeClass, selectedMedia, effectiveTrackId, resolvedColorsForApply)
+                        || scheduleAmllSelectReload(runtime, runtimeClass, selectedMedia)
+                } else {
+                    scheduleAmllSelectReload(runtime, runtimeClass, selectedMedia)
+                }
             }
 
             val rebuiltActive = runCatching { rebuiltPlayerActiveProbe() }.getOrDefault(false)
-            val presentationSummary = inspectPresentationSummary(runtime, runtimeClass)
+            val presentationSummary = presState.summary
             lastReloadSummary = if (injectedColors) {
-                "已注入替换封面 ($reason)"
+                when {
+                    deliveredViaNativePending -> "已通过 AMLL 原生异步链路送达封面 ($reason)"
+                    selectedMediaMatchesTarget -> "已注入替换封面 ($reason)"
+                    else -> "已预注入缓存等待AMLL切歌 ($reason)"
+                }
             } else {
                 "已同步 ($reason): 驱逐=$evictedCount, 重载=${if (reloadScheduled) "已调度" else "待切歌"}"
             }
             logger.info(
                 TAG,
-                "AMLL 封面兼容刷新 ($reason): trackId=${effectiveTrackId ?: "<none>"} " +
-                    "injected=$injectedColors evicted=$evictedCount reloadScheduled=$reloadScheduled " +
-                    "rebuiltPlayer=$rebuiltActive $presentationSummary",
+                "AMLL 封面兼容刷新 ($reason): gen=$expectedGeneration trackId=${effectiveTrackId ?: "<none>"} " +
+                    "selectedMatch=$selectedMediaMatchesTarget injected=$injectedColors nativePending=$deliveredViaNativePending " +
+                    "evicted=$evictedCount reloadScheduled=$reloadScheduled rebuiltPlayer=$rebuiltActive $presentationSummary",
             )
         }.onFailure { error ->
             lastReloadSummary = "AMLL 兼容同步异常（已安全降级）: ${error.message}"
@@ -428,10 +555,17 @@ class AmllCompatBridge(
         }
     }
 
-    private fun hasNonNullCacheEntry(coversReader: Any, trackId: String): Boolean = runCatching {
+    private data class PresentationState(
+        val hasArtwork: Boolean,
+        val loading: Boolean,
+        val summary: String,
+    )
+
+    private fun hasExpectedInjectedCacheEntry(coversReader: Any, trackId: String): Boolean = runCatching {
+        val expected = synchronized(injectedColorsByTrackId) { injectedColorsByTrackId[trackId] } ?: return false
         val cacheMap = readFieldValue(coversReader, coversReader.javaClass, "cache") as? Map<*, *> ?: return false
         synchronized(coversReader) {
-            cacheMap[trackId] != null
+            cacheMap[trackId] === expected
         }
     }.getOrDefault(false)
 
@@ -447,24 +581,89 @@ class AmllCompatBridge(
     }.getOrNull()
 
     @Suppress("UNCHECKED_CAST")
+    private fun primePendingFutureIfMapped(trackId: String, songPath: String?) {
+        runCatching {
+            val coverFile = coverPathResolver(trackId, songPath) ?: return
+            if (!Files.isRegularFile(coverFile)) return
+            val runtime = runtimeResolver() ?: return
+            val runtimeClass = runtime.javaClass
+            if (readFieldValue(runtime, runtimeClass, "closed") as? Boolean == true) return
+            val coversReader = readFieldValue(runtime, runtimeClass, "covers") ?: return
+            val readerClass = coversReader.javaClass
+            val cacheMap = readFieldValue(coversReader, readerClass, "cache") as? MutableMap<Any?, Any?> ?: return
+            val pendingMap = readFieldValue(coversReader, readerClass, "pending") as? MutableMap<Any?, Any?> ?: return
+
+            synchronized(coversReader) {
+                val expected = synchronized(injectedColorsByTrackId) { injectedColorsByTrackId[trackId] }
+                if (expected != null && cacheMap[trackId] === expected) {
+                    return
+                }
+                // 若此前曾缓存 null（纯黑），先移除以便 AMLL load(trackId) 命中下方的 pending Future
+                if (cacheMap.containsKey(trackId) && cacheMap[trackId] == null) {
+                    cacheMap.remove(trackId)
+                }
+                val existingBridgeFuture = synchronized(bridgePendingFutures) { bridgePendingFutures[trackId] }
+                if (existingBridgeFuture != null && !existingBridgeFuture.isDone && pendingMap[trackId] === existingBridgeFuture) {
+                    return
+                }
+                val future = CompletableFuture<Any?>()
+                pendingMap[trackId] = future
+                synchronized(bridgePendingFutures) {
+                    bridgePendingFutures[trackId] = future
+                }
+            }
+        }
+    }
+
+    private fun completeBridgePendingFuture(coversReader: Any, trackId: String, result: Any?) {
+        val future = synchronized(bridgePendingFutures) { bridgePendingFutures.remove(trackId) } ?: return
+        runCatching {
+            val pendingMap = readFieldValue(coversReader, coversReader.javaClass, "pending") as? MutableMap<*, *>
+            synchronized(coversReader) {
+                if (pendingMap?.get(trackId) === future) {
+                    pendingMap.remove(trackId)
+                }
+            }
+        }
+        future.complete(result)
+    }
+
+    private fun completeAndClearBridgePendingFutures(result: Any?) {
+        val snapshot = synchronized(bridgePendingFutures) {
+            val list = bridgePendingFutures.values.toList()
+            bridgePendingFutures.clear()
+            list
+        }
+        snapshot.forEach { future -> runCatching { future.complete(result) } }
+    }
+
+    @Suppress("UNCHECKED_CAST")
     private fun putDecodedColorsIntoAmllCache(
         coversReader: Any,
         trackId: String,
         colors: Any,
-    ) {
+    ): Boolean {
         val readerClass = coversReader.javaClass
-        val cacheMap = readFieldValue(coversReader, readerClass, "cache") as? MutableMap<Any?, Any?> ?: return
+        val cacheMap = readFieldValue(coversReader, readerClass, "cache") as? MutableMap<Any?, Any?> ?: return false
         val pendingMap = readFieldValue(coversReader, readerClass, "pending") as? MutableMap<*, *>
+        val bridgeFuture = synchronized(bridgePendingFutures) { bridgePendingFutures.remove(trackId) }
         synchronized(coversReader) {
             cacheMap[trackId] = colors
             pendingMap?.remove(trackId)
         }
+        if (bridgeFuture != null && !bridgeFuture.isDone) {
+            val hadConsumer = bridgeFuture.numberOfDependents > 0
+            bridgeFuture.complete(colors)
+            return hadConsumer
+        }
+        return false
     }
 
     private fun evictCoverPaletteCache(
         coversReader: Any,
         trackId: String?,
         clearAll: Boolean,
+        removePending: Boolean = true,
     ): Int {
         val readerClass = coversReader.javaClass
         val cacheMap = readFieldValue(coversReader, readerClass, "cache") as? MutableMap<*, *> ?: return 0
@@ -473,7 +672,7 @@ class AmllCompatBridge(
             if (clearAll || trackId.isNullOrBlank()) {
                 val count = cacheMap.size
                 cacheMap.clear()
-                pendingMap?.clear()
+                if (removePending) pendingMap?.clear()
                 count
             } else {
                 val removed = if (cacheMap.containsKey(trackId)) {
@@ -482,10 +681,50 @@ class AmllCompatBridge(
                 } else {
                     0
                 }
-                pendingMap?.remove(trackId)
+                if (removePending) pendingMap?.remove(trackId)
                 removed
             }
         }
+    }
+
+    private fun scheduleAmllCoverApply(
+        runtime: Any,
+        runtimeClass: Class<*>,
+        mediaItem: Any,
+        artworkKey: String,
+        colors: Any,
+    ): Boolean {
+        val trackKey = readFieldValue(runtime, runtimeClass, "key") as? String ?: return false
+        val applyMethod = findApplyCoverMethod(runtimeClass, mediaItem.javaClass, colors.javaClass) ?: return false
+        val enqueueMethod = findEnqueueMethod(runtimeClass)
+        if (enqueueMethod != null) {
+            val action: () -> Unit = {
+                runCatching {
+                    applyMethod.invoke(runtime, mediaItem, trackKey, artworkKey, colors)
+                }.onFailure { err ->
+                    logger.debug(TAG, "AMLL 原生 applyCover 调度异常: ${err.message}")
+                }
+            }
+            enqueueMethod.invoke(runtime, action)
+            return true
+        }
+        applyMethod.invoke(runtime, mediaItem, trackKey, artworkKey, colors)
+        return true
+    }
+
+    private fun findApplyCoverMethod(
+        runtimeClass: Class<*>,
+        mediaClass: Class<*>,
+        colorsClass: Class<*>,
+    ): Method? {
+        return runtimeClass.declaredMethods.firstOrNull { method ->
+            method.name == "applyCover" &&
+                method.parameterCount == 4 &&
+                method.parameterTypes[0].isAssignableFrom(mediaClass) &&
+                method.parameterTypes[1] == String::class.java &&
+                method.parameterTypes[2] == String::class.java &&
+                method.parameterTypes[3].isAssignableFrom(colorsClass)
+        }?.apply { trySetAccessible() }
     }
 
     private fun scheduleAmllSelectReload(
@@ -510,29 +749,34 @@ class AmllCompatBridge(
         return true
     }
 
-    private fun inspectPresentationSummary(runtime: Any, runtimeClass: Class<*>): String = runCatching {
+    private fun inspectPresentationState(runtime: Any, runtimeClass: Class<*>): PresentationState = runCatching {
         val flow = invokeNoArgMethod(runtime, runtimeClass, "getPresentation")
             ?: readFieldValue(runtime, runtimeClass, "mutablePresentation")
-            ?: return ""
+            ?: return PresentationState(hasArtwork = false, loading = false, summary = "")
         val valueMethod = generateSequence<Class<*>>(flow.javaClass) { it.superclass }
             .flatMap { it.methods.asSequence() }
             .firstOrNull { it.name == "getValue" && it.parameterCount == 0 }
-            ?: return ""
+            ?: return PresentationState(hasArtwork = false, loading = false, summary = "")
         valueMethod.trySetAccessible()
-        val presentation = valueMethod.invoke(flow) ?: return ""
+        val presentation = valueMethod.invoke(flow)
+            ?: return PresentationState(hasArtwork = false, loading = false, summary = "")
         val artwork = presentation.javaClass.methods
             .firstOrNull { it.name == "getArtwork" && it.parameterCount == 0 }
             ?.invoke(presentation)
-        val loading = presentation.javaClass.methods
+        val loading = (presentation.javaClass.methods
             .firstOrNull { it.name == "getArtworkLoading" && it.parameterCount == 0 }
-            ?.invoke(presentation)
+            ?.invoke(presentation) as? Boolean) ?: false
         val sizeText = if (artwork != null) {
             "ready(${artwork.javaClass.simpleName})"
         } else {
             "null"
         }
-        "presentation[artwork=$sizeText, loading=$loading]"
-    }.getOrDefault("")
+        PresentationState(
+            hasArtwork = artwork != null,
+            loading = loading,
+            summary = "presentation[artwork=$sizeText, loading=$loading]",
+        )
+    }.getOrDefault(PresentationState(hasArtwork = false, loading = false, summary = ""))
 
     private fun extractMediaProp(media: Any?, getterName: String): String? {
         if (media == null) return null
@@ -585,6 +829,9 @@ class AmllCompatBridge(
         private const val AMLL_MAX_DECODE_EDGE_PX = 1024
         private const val AMLL_PASSTHROUGH_MAX_BYTES = 512 * 1024
         private const val MAX_NORMALIZED_CACHE_ENTRIES = 16
+        private const val MAX_INJECTED_TRACK_REFS = 32
+        private const val SETTLE_DELAY_FAST_MS = 150L
+        private const val SETTLE_DELAY_SLOW_MS = 450L
 
         fun defaultProbeRebuiltPlayerMBean(): Boolean = runCatching {
             val server = ManagementFactory.getPlatformMBeanServer()
