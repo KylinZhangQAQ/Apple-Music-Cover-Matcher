@@ -144,6 +144,46 @@ class ListCoverThumbnailTest {
         assertNotNull(host)
     }
 
+    @Test
+    fun `decodeIndependentBitmap returns distinct Skia bitmaps so host RefCountedImageBitmap close never invalidates cached cover`() {
+        val root = tempFolder.newFolder("skia-ownership-test").toPath()
+        val coverPath = createTestJpeg(root.resolve("ownership-cover.jpg"), 800, 800, Color(210, 60, 80))
+        val adapter = SpwCoverDisplayAdapter(
+            spwVersion = "1.20.0",
+            cacheDir = root.resolve("cache"),
+            logger = PluginLogger(root.resolve("logs")),
+            resolver = SpwCoverDisplayAdapter.CoverPathResolver { _, _ -> coverPath },
+        )
+
+        val first = adapter.decodeIndependentBitmap(coverPath, 512, 512)
+        val second = adapter.decodeIndependentBitmap(coverPath, 512, 512)
+        assertNotNull(first)
+        assertNotNull(second)
+        assertTrue("每次 readImage 调用必须返回独立的 ImageBitmap 实例", first !== second)
+
+        val skiaAsset = Class.forName("androidx.compose.ui.graphics.SkiaImageAsset_skikoKt")
+        val asSkiaBitmap = skiaAsset.getMethod("asSkiaBitmap", androidx.compose.ui.graphics.ImageBitmap::class.java)
+        val skia1 = asSkiaBitmap.invoke(null, first)!!
+        val skia2 = asSkiaBitmap.invoke(null, second)!!
+        assertTrue("底层 Skia Bitmap 必须独立，不能共享原生指针", skia1 !== skia2)
+
+        // 模拟 SPW 1.20 PlaybackService 切歌/重复刷新时 oldOwner.close() -> skiaBitmap.close()
+        val closeMethod = skia1.javaClass.getMethod("close")
+        val isClosedMethod = skia1.javaClass.getMethod("isClosed")
+        closeMethod.invoke(skia1)
+        assertEquals(true, isClosedMethod.invoke(skia1))
+        assertEquals("关闭旧位图后，新返回的 Skia Bitmap 仍须保持未关闭状态", false, isClosedMethod.invoke(skia2))
+
+        // 第三次从 BufferedImage 缓存获取也必须返回未关闭的新 Skia Bitmap
+        val third = adapter.decodeIndependentBitmap(coverPath, 512, 512)
+        assertNotNull(third)
+        val skia3 = asSkiaBitmap.invoke(null, third)!!
+        assertEquals(false, isClosedMethod.invoke(skia3))
+        closeMethod.invoke(skia2)
+        closeMethod.invoke(skia3)
+        adapter.close()
+    }
+
     private fun createTestJpeg(path: Path, width: Int, height: Int, color: Color): Path {
         val img = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
         val g = img.createGraphics()

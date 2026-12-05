@@ -122,8 +122,13 @@ class SpwCoverDisplayAdapter(
     var liveCoverRevision by mutableLongStateOf(0L)
         private set
 
-    private val bitmapCache = object : LinkedHashMap<BitmapCacheKey, ImageBitmap>(24, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BitmapCacheKey, ImageBitmap>?): Boolean =
+    // 缓存缩放后的 JVM BufferedImage，而非直接缓存 Compose ImageBitmap：
+    // SPW 1.20 的 PlaybackService 会将 TagParser.readImage 返回的 ImageBitmap 底层 Skia Bitmap
+    // 交给 RefCountedImageBitmap 独占管理，并在切歌/重复刷新时调用 oldOwner.close() -> skiaBitmap.close()。
+    // 若直接复用同一个 ImageBitmap，第二次命中缓存后旧 RefCountedImageBitmap.close() 会销毁共享的
+    // 原生 Skia Bitmap，导致底部播放器栏（FullScreenCover / CoverContentCollapse）缩略图失效。
+    private val bitmapCache = object : LinkedHashMap<BitmapCacheKey, BufferedImage>(24, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BitmapCacheKey, BufferedImage>?): Boolean =
             size > MAX_BITMAP_CACHE
     }
 
@@ -336,19 +341,16 @@ class SpwCoverDisplayAdapter(
                 }
             }
 
-            // Diagnostic Hook: PlaybackMonitorKt.updateImageBitmap(PlaybackMonitor, RefCountedImageBitmap)
-            // 仅用于确认宿主是否把 Hook 返回的位图送入 PlaybackMonitor 状态流，不修改结果。
+            // Diagnostic Hook: PlaybackMonitorKt.updateImageBitmap(PlaybackMonitor, RefCountedImageBitmap[, String])
+            // 兼容 SPW 1.19.x（2 参）与 SPW 1.20+（3 参，新增 sourceId）。
+            // 仅在宿主出现竞态 null 封面时抑制覆盖，并记录底栏/主界面位图流状态。
             runCatching {
                 val monitorKt = Class.forName(
                     "com.xuncorp.voxzen.service.PlaybackMonitorKt",
                     false,
                     targets.hostClassLoader,
                 )
-                val updateMethod = monitorKt.declaredMethods.firstOrNull { method ->
-                    Modifier.isStatic(method.modifiers) &&
-                        method.name == "updateImageBitmap" &&
-                        method.parameterCount == 2
-                } ?: return@runCatching
+                val updateMethod = findUpdateImageBitmapMethod(monitorKt) ?: return@runCatching
                 val handle = WorkshopApi.hookRegistrar.hookMethod(
                     className = updateMethod.declaringClass.name,
                     methodName = updateMethod.name,
@@ -356,6 +358,7 @@ class SpwCoverDisplayAdapter(
                     callback = object : MethodHook(priority = 35) {
                         override fun before(call: MethodHookParam) {
                             val bitmap = call.args.getOrNull(1)
+                            val sourceId = call.args.getOrNull(2) as? String
                             if (bitmap == null && overrideEnabled.get() && currentTrack != null) {
                                 val track = currentTrack
                                 val coverFile = track?.let { item ->
@@ -367,16 +370,25 @@ class SpwCoverDisplayAdapter(
                                     // 宿主在启动/刷新竞态中会把已解码结果置为 null；有插件映射时保留上一次非空位图。
                                     call.setResult(Unit)
                                     if (hookMissLogBudget.getAndIncrement() < 80) {
-                                        logger.debug(TAG, "抑制宿主 null 封面，保留插件位图: ${track?.title}")
+                                        logger.debug(TAG, "抑制宿主 null 封面，保留插件位图: ${track.title}")
                                     }
                                     return
                                 }
                             }
                             if (hookMissLogBudget.getAndIncrement() < 80) {
+                                val closedFlag = bitmap?.let { ref ->
+                                    runCatching {
+                                        ref.javaClass.declaredMethods
+                                            .firstOrNull { it.name.startsWith("isClosed") && it.parameterCount == 0 }
+                                            ?.apply { trySetAccessible() }
+                                            ?.invoke(ref)
+                                    }.getOrNull()
+                                }
                                 logger.debug(
                                     TAG,
-                                    "PlaybackMonitor.updateImageBitmap: " +
-                                        (bitmap?.javaClass?.name ?: "null"),
+                                    "PlaybackMonitor.updateImageBitmap(${updateMethod.parameterCount}p): " +
+                                        "bitmap=${bitmap?.javaClass?.simpleName ?: "null"} " +
+                                        "sourceId=${sourceId ?: "<none>"} closed=$closedFlag",
                                 )
                             }
                         }
@@ -609,12 +621,25 @@ class SpwCoverDisplayAdapter(
             val monitorClass = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitor", false, loader)
             val monitor = monitorClass.getField("INSTANCE").get(null)
             val monitorKt = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitorKt", false, loader)
-            val update = monitorKt.declaredMethods.firstOrNull {
-                Modifier.isStatic(it.modifiers) && it.name == "updateImageBitmap" && it.parameterCount == 2
-            } ?: return false
+            val update = findUpdateImageBitmapMethod(monitorKt) ?: return false
+            // SPW 1.20+ 在更新 PlaybackMonitor 位图前会通知共享缩放缓存刷新底图源
+            runCatching {
+                val cacheKt = Class.forName("com.xuncorp.voxzen.image.ScaledImageBitmapCacheKt", false, loader)
+                val sharedCache = cacheKt.getMethod("getSharedScaledImageBitmapCache").invoke(null)
+                if (sharedCache != null) {
+                    sharedCache.javaClass.getMethod("onSourceChanged", refClass).invoke(sharedCache, ref)
+                }
+            }
             update.trySetAccessible()
-            update.invoke(null, monitor, ref)
-            logger.debug(TAG, "已直接推送插件封面到 PlaybackMonitor: $coverFile")
+            if (update.parameterCount == 3) {
+                update.invoke(null, monitor, ref, currentTrack?.id)
+            } else {
+                update.invoke(null, monitor, ref)
+            }
+            logger.debug(
+                TAG,
+                "已直接推送插件封面到 PlaybackMonitor(${update.parameterCount}p, sourceId=${currentTrack?.id ?: "<none>"}): $coverFile",
+            )
             true
         }.onFailure { error ->
             logger.warn(TAG, "直接推送封面到 PlaybackMonitor 失败，回退宿主刷新", error)
@@ -846,8 +871,20 @@ class SpwCoverDisplayAdapter(
         return decoded
     }
 
+    private fun findUpdateImageBitmapMethod(monitorKt: Class<*>): Method? {
+        val candidates = monitorKt.declaredMethods.filter { method ->
+            Modifier.isStatic(method.modifiers) &&
+                method.name == "updateImageBitmap" &&
+                (method.parameterCount == 3 || method.parameterCount == 2)
+        }
+        return candidates.firstOrNull { it.parameterCount == 3 }
+            ?: candidates.firstOrNull { it.parameterCount == 2 }
+    }
+
     /**
-     * 将插件数据目录中的独立图片文件按宿主请求尺寸安全解码为 Compose ImageBitmap。
+     * 将插件数据目录中的独立图片文件按宿主请求尺寸安全解码为全新的 Compose ImageBitmap。
+     * 每次调用都从缓存的缩放 BufferedImage 生成独立 Skia Bitmap，避免 SPW 1.20
+     * RefCountedImageBitmap.close() 释放底层原生内存时误伤缓存或新位图。
      */
     internal fun decodeIndependentBitmap(coverFile: Path, reqWidth: Int, reqHeight: Int): ImageBitmap? {
         if (!Files.isRegularFile(coverFile)) return null
@@ -857,18 +894,32 @@ class SpwCoverDisplayAdapter(
         val mtime = runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L)
         val cacheKey = BitmapCacheKey(normalized, mtime, targetW, targetH)
 
-        synchronized(bitmapCache) {
-            bitmapCache[cacheKey]?.let { return it }
+        val cachedBuffered = synchronized(bitmapCache) { bitmapCache[cacheKey] }
+        val buffered = cachedBuffered ?: run {
+            val decoded = decodeScaledBufferedImage(coverFile, targetW, targetH) ?: return null
+            synchronized(bitmapCache) {
+                bitmapCache[cacheKey] = decoded
+            }
+            decoded
         }
 
-        val decoded = decodeScaledImageBitmap(coverFile, targetW, targetH) ?: return null
-        synchronized(bitmapCache) {
-            bitmapCache[cacheKey] = decoded
-        }
-        return decoded
+        return runCatching {
+            buffered.toComposeImageBitmap()
+        }.onFailure { error ->
+            logger.warn(TAG, "构建独立封面 Skia 位图失败，自动回退宿主原始封面 ($coverFile)", error)
+        }.getOrNull()
     }
 
     private fun decodeScaledImageBitmap(coverFile: Path, targetW: Int, targetH: Int): ImageBitmap? {
+        val buffered = decodeScaledBufferedImage(coverFile, targetW, targetH) ?: return null
+        return runCatching {
+            buffered.toComposeImageBitmap()
+        }.onFailure { error ->
+            logger.warn(TAG, "解码独立封面失败，自动回退宿主原始封面 ($coverFile)", error)
+        }.getOrNull()
+    }
+
+    private fun decodeScaledBufferedImage(coverFile: Path, targetW: Int, targetH: Int): BufferedImage? {
         return runCatching {
             val sourceImage = Files.newInputStream(coverFile).use { ImageIO.read(it) }
                 ?: error("无法解码封面图像: $coverFile")
@@ -877,10 +928,18 @@ class SpwCoverDisplayAdapter(
                 val srcH = sourceImage.height
                 require(srcW > 0 && srcH > 0) { "无效图片尺寸: ${srcW}x${srcH}" }
 
-                val rendered: BufferedImage = if (srcW <= targetW && srcH <= targetH &&
+                if (srcW <= targetW && srcH <= targetH &&
                     sourceImage.type == BufferedImage.TYPE_INT_ARGB
                 ) {
-                    sourceImage
+                    // 复制为独立 BufferedImage，避免 finally 中 sourceImage.flush() 影响缓存副本
+                    BufferedImage(srcW, srcH, BufferedImage.TYPE_INT_ARGB).also { copy ->
+                        val g2d = copy.createGraphics()
+                        try {
+                            g2d.drawImage(sourceImage, 0, 0, null)
+                        } finally {
+                            g2d.dispose()
+                        }
+                    }
                 } else {
                     val ratio = minOf(targetW.toDouble() / srcW.toDouble(), targetH.toDouble() / srcH.toDouble())
                         .coerceAtMost(1.0)
@@ -903,10 +962,6 @@ class SpwCoverDisplayAdapter(
                         }
                     }
                 }
-
-                val composeBitmap = rendered.toComposeImageBitmap()
-                if (rendered !== sourceImage) rendered.flush()
-                composeBitmap
             } finally {
                 sourceImage.flush()
             }

@@ -66,6 +66,7 @@ class SimulatedSpwHost(
         override fun changeExclusive(exclusive: Boolean) {}
         override fun pause() { isPlayingValue = false }
         override fun play() { isPlayingValue = true }
+        override fun isPlaying(): Boolean = isPlayingValue
         override fun previous() {}
         override fun next() {}
         override fun seekTo(position: Long) {}

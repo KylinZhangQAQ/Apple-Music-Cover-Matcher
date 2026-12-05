@@ -23,8 +23,8 @@
 ### 快速安装
 
 1. 从本仓库的 [Releases](https://github.com/KylinZhangQAQ/apple-music-cover-matcher/releases) 下载最新 `.spmod` 插件包（或自行本地构建）。
-2. 打开 **Salt Player for Windows**（建议 `1.19.0` 及以上版本）。
-3. 进入 **设置 → 创意工坊 → 模组管理 → 导入**，选择 `apple-music-cover-matcher-1.0.2.spmod` 并启用。
+2. 打开 **Salt Player for Windows**（已适配 `1.20`，兼容 `1.19.0` 及以上版本）。
+3. 进入 **设置 → 创意工坊 → 模组管理 → 导入**，选择 `apple-music-cover-matcher-1.0.3.spmod` 并启用。
 4. 按提示授予插件权限：
    - **曲库读取**：扫描本地歌曲信息与识别当前播放曲目（只读，不修改文件）。
    - **类变换**：在播放器主界面、列表及专辑页显示独立封面，并在顶部栏添加工作台快捷入口。
@@ -37,7 +37,7 @@
 ## 使用前提与依赖
 
 - **系统**：Windows 10 / Windows 11（x64）。
-- **宿主**：Salt Player for Windows `1.19.0` 及以上（Microsoft Store 或 Steam 渠道）。
+- **宿主**：Salt Player for Windows `1.19.0` 及以上（已适配 `1.20`，支持 Microsoft Store 与 Steam 渠道）。
 - **网络**：匹配与下载封面时需要访问 Apple 官方公开目录服务与 `*.mzstatic.com`；已经下载的封面可离线显示。
 - **构建**：仅本地构建时需要 JDK 25+；普通用户下载 `.spmod` 无需安装 JDK。
 - **权限**：曲库读取、类变换为必需；快捷键权限可选。
@@ -68,7 +68,7 @@
 
 - **CN 区搜索**：公开 iTunes Search API 的中国区音乐目录不完整；部分专辑（包括一些原声带）可能需要切换到 JP/TW/HK，或配置 Apple Music Developer Token 使用 Catalog API。
 - **403 风控**：Apple 接口可能按 IP 限流；插件已改为 403 熔断冷却 10 分钟，冷却期内不会继续请求。若长时间仍 403，请更换网络出口或等待风控解除。
-- **宿主版本**：Hook 目标名按 SPW `1.19.3` 验证，升级宿主后需要重新核对。
+- **宿主版本**：Hook 目标已按 SPW `1.20.0` 验证（同时兼容 `1.19.3`）；宿主大版本升级后如内部结构变更，插件会安全降级并需重新核对。
 
 ---
 
@@ -113,7 +113,7 @@ Apple Music 各国家/地区曲库授权不同，公开 iTunes Search API 的中
 .\gradlew.bat clean test plugin
 ```
 
-构建产物位于 `build/libs/apple-music-cover-matcher-1.0.2.spmod`。
+构建产物位于 `build/libs/apple-music-cover-matcher-1.0.3.spmod`。
 
 ---
 

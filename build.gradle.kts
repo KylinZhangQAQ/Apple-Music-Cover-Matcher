@@ -6,12 +6,12 @@ plugins {
     kotlin("jvm") version "2.4.20"
     kotlin("plugin.serialization") version "2.4.20"
     id("org.jetbrains.kotlin.plugin.compose") version "2.4.20"
-    id("org.jetbrains.compose") version "1.12.2"
-    id("com.xuncorp.spw.workshop") version "0.1.0-dev23"
+    id("org.jetbrains.compose") version "1.13.0"
+    id("com.xuncorp.spw.workshop") version "0.1.0-dev25"
 }
 
 group = "com.applemusic.covermatcher"
-version = "1.0.2"
+version = "1.0.3"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -32,23 +32,23 @@ kotlin {
 
 dependencies {
     compileOnly(kotlin("stdlib"))
-    compileOnly("com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev23") {
+    compileOnly("com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev25") {
         isTransitive = false
     }
     compileOnly("org.pf4j:pf4j:3.12.0")
 
     // Host provides Compose Desktop and Skiko at runtime; keep compileOnly to avoid PF4J classloader split.
-    compileOnly("org.jetbrains.compose.desktop:desktop:1.12.2")
+    compileOnly("org.jetbrains.compose.desktop:desktop:1.13.0")
 
     // Salt UI & runtime persistence / JSON libraries packaged into .spmod lib/
-    implementation("io.github.moriafly:salt-ui:3.0.0-beta03")
+    implementation("io.github.moriafly:salt-ui:3.1.0")
     implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.9.0")
     implementation("org.xerial:sqlite-jdbc:3.49.1.0")
 
     // Test dependencies: full runtime access to Workshop API, Compose Desktop/Skiko, and JUnit 4
     testImplementation(kotlin("stdlib"))
     testImplementation("junit:junit:4.13.2")
-    testImplementation("com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev23") {
+    testImplementation("com.github.Moriafly.spw-workshop-api:spw-workshop-api:0.1.0-dev25") {
         isTransitive = false
     }
     testImplementation("org.pf4j:pf4j:3.12.0")
@@ -63,6 +63,8 @@ configurations.runtimeClasspath {
     exclude(group = "net.java.dev.jna")
     exclude(group = "androidx.lifecycle")
     exclude(group = "org.jetbrains.androidx.lifecycle")
+    exclude(group = "androidx.savedstate")
+    exclude(group = "org.jetbrains.androidx.savedstate")
     exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core")
     exclude(group = "org.jetbrains.kotlinx", module = "kotlinx-coroutines-core-jvm")
     listOf("animation", "foundation", "material", "material3", "runtime", "ui", "desktop", "components")
@@ -93,6 +95,7 @@ spmod {
 
 tasks.named<Zip>("plugin") {
     archiveFileName.set("apple-music-cover-matcher-${project.version}.spmod")
+    duplicatesStrategy = org.gradle.api.file.DuplicatesStrategy.EXCLUDE
     exclude("**/kotlin-stdlib-*.jar", "**/annotations-*.jar")
 }
 
