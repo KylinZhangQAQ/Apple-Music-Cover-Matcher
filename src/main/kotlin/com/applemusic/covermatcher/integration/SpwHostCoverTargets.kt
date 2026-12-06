@@ -75,7 +75,11 @@ class SpwHostCoverTargets(
     fun toReport(): CompatibilityReport {
         val details = buildList {
             if (tagParserReadImage != null) {
-                add("TagParser 封面解码方法已就绪: ${tagParserReadImage.declaringClass.name}.${tagParserReadImage.name}(String, int, int)")
+                if (supportsMethodHookReturnOverride) {
+                    add("TagParser 封面解码方法已就绪: ${tagParserReadImage.declaringClass.name}.${tagParserReadImage.name}(String, int, int)")
+                } else {
+                    add("TagParser.readImage 保持原生透传（规避宿主 WorkshopMethodAdvice 返回值丢失缺陷，已由 PlaybackService/PlaybackMonitor/SMTC 统一同步接管）")
+                }
             } else {
                 add("TagParser 封面解码方法未找到（宿主版本可能变更或处于纯 API 环境）")
             }

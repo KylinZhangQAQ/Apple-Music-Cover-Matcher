@@ -42,11 +42,15 @@ import java.nio.file.Path
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionStage
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
+import kotlin.coroutines.Continuation
+import kotlin.coroutines.CoroutineContext
 
 /**
  * SPW 主播放界面独立封面显示集成适配器。
@@ -114,6 +118,9 @@ class SpwCoverDisplayAdapter(
     private var hostClassLoader: ClassLoader? = null
 
     @Volatile
+    private var hostSupportsMethodHookReturnOverride: Boolean = true
+
+    @Volatile
     private var byteCoverHookCount: Int = 0
 
     @Volatile
@@ -121,6 +128,10 @@ class SpwCoverDisplayAdapter(
 
     @Volatile
     private var currentTrack: MediaItem? = null
+
+    private val smtcSyncExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "amcm-smtc-cover-sync").apply { isDaemon = true }
+    }
 
     @Volatile
     var compatibilityReport: SpwHostCoverTargets.CompatibilityReport = SpwHostCoverTargets.CompatibilityReport(
@@ -262,11 +273,19 @@ class SpwCoverDisplayAdapter(
             logger = logger,
         )
         hostClassLoader = targets.hostClassLoader
+        hostSupportsMethodHookReturnOverride = targets.supportsMethodHookReturnOverride
         val report = targets.toReport()
 
         try {
             // Hook 1: TagParser.(String, int, int) -> ImageBitmap
-            targets.tagParserReadImage?.let { readImageMethod ->
+            // 同样受 supportsMethodHookReturnOverride 保护：
+            // 在 SPW 1.19.3 / 1.20.0 中宿主 WorkshopMethodAdvice.exit 存在 R8 优化缺陷，
+            // 若在此调用 call.setResult(decoded)，宿主 PlaybackService 将收到 null，导致
+            // PlaybackService.imageBitmapOwner 被置空、Windows SMTC 媒体浮窗封面丢失。
+            // 跳过 Hook 1 后，未匹配/已删除曲目原生走宿主解码与 SMTC 同步，已匹配曲目由
+            // pushCoverToPlaybackMonitor 统一写入 PlaybackService.imageBitmapOwner + PlaybackMonitor + updateJMTC。
+            if (targets.supportsMethodHookReturnOverride) {
+                targets.tagParserReadImage?.let { readImageMethod ->
                 handles += WorkshopApi.hookRegistrar.hookMethod(
                     className = readImageMethod.declaringClass.name,
                     methodName = readImageMethod.name,
@@ -308,6 +327,7 @@ class SpwCoverDisplayAdapter(
                         }
                     },
                 )
+                }
             }
 
             // Hook 1b: TagParser.readImageToByteArray(Vri) -> byte[]
@@ -390,7 +410,8 @@ class SpwCoverDisplayAdapter(
                         override fun before(call: MethodHookParam) {
                             val bitmap = call.args.getOrNull(1)
                             val sourceId = call.args.getOrNull(2) as? String
-                            if (bitmap == null && overrideEnabled.get() && currentTrack != null) {
+                            val isOwnPush = PUSHING_OWN_COVER.get() == true
+                            if (!isOwnPush && bitmap == null && overrideEnabled.get() && currentTrack != null) {
                                 val track = currentTrack
                                 val coverFile = track?.let { item ->
                                     runCatching {
@@ -404,6 +425,26 @@ class SpwCoverDisplayAdapter(
                                         logger.debug(TAG, "抑制宿主 null 封面，保留插件位图: ${track.title}")
                                     }
                                     return
+                                }
+                            }
+                            // 在 SPW 1.20 原生透传模式下，当宿主刚为已匹配曲目加载完原始内嵌封面时，
+                            // 立即在后台将插件 Apple Music 封面补推到 PlaybackService + PlaybackMonitor + SMTC，
+                            // 防止切歌时序竞态导致原生封面覆盖掉插件封面。
+                            if (!isOwnPush && !hostSupportsMethodHookReturnOverride &&
+                                installed.get() && overrideEnabled.get()
+                            ) {
+                                val track = currentTrack
+                                if (track != null && (sourceId.isNullOrBlank() || track.id.isBlank() || sourceId == track.id)) {
+                                    val coverFile = runCatching {
+                                        resolver.resolve(trackId = track.id, songPath = track.path)
+                                    }.getOrNull()
+                                    if (coverFile != null) {
+                                        schedulePlaybackCoverAndSmtcSync(
+                                            coverFile = coverFile,
+                                            expectedEpoch = playbackEpoch.get(),
+                                            expectedTrackId = track.id,
+                                        )
+                                    }
                                 }
                             }
                             if (hookMissLogBudget.getAndIncrement() < 80) {
@@ -664,7 +705,10 @@ class SpwCoverDisplayAdapter(
             val monitor = monitorClass.getField("INSTANCE").get(null)
             val monitorKt = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitorKt", false, loader)
             val update = findUpdateImageBitmapMethod(monitorKt) ?: return false
-            // SPW 1.20+ 在更新 PlaybackMonitor 位图前会通知共享缩放缓存刷新底图源
+            // 1. 同步更新宿主 PlaybackService.imageBitmapOwner（在 imageBitmapOwnerLock 内安全替换并释放旧 owner），
+            //    让后续 Windows SMTC (updateJMTC -> JmtcCoverFileCache) 直接读取该 Apple Music 封面。
+            val serviceUpdated = syncPlaybackServiceImageBitmapOwner(loader, ref)
+            // 2. SPW 1.20+ 在更新 PlaybackMonitor 位图前通知共享缩放缓存刷新底图源
             runCatching {
                 val cacheKt = Class.forName("com.xuncorp.voxzen.image.ScaledImageBitmapCacheKt", false, loader)
                 val sharedCache = cacheKt.getMethod("getSharedScaledImageBitmapCache").invoke(null)
@@ -672,21 +716,146 @@ class SpwCoverDisplayAdapter(
                     sharedCache.javaClass.getMethod("onSourceChanged", refClass).invoke(sharedCache, ref)
                 }
             }
+            // 3. 推送到 PlaybackMonitor（主播放页 + 底部播放器栏）
             update.trySetAccessible()
-            if (update.parameterCount == 3) {
-                update.invoke(null, monitor, ref, currentTrack?.id)
-            } else {
-                update.invoke(null, monitor, ref)
+            PUSHING_OWN_COVER.set(true)
+            try {
+                if (update.parameterCount == 3) {
+                    update.invoke(null, monitor, ref, currentTrack?.id)
+                } else {
+                    update.invoke(null, monitor, ref)
+                }
+            } finally {
+                PUSHING_OWN_COVER.remove()
+            }
+            // 4. 异步触发宿主原生 PlaybackService.updateJMTC(mediaItem) 同步更新 Windows 系统媒体控制界面 (SMTC)
+            if (serviceUpdated) {
+                triggerPlaybackServiceJmtcUpdateAsync(
+                    loader = loader,
+                    expectedEpoch = playbackEpoch.get(),
+                    expectedTrackId = currentTrack?.id,
+                    coverFile = coverFile,
+                )
             }
             logger.debug(
                 TAG,
-                "已直接推送插件封面到 PlaybackMonitor(${update.parameterCount}p, sourceId=${currentTrack?.id ?: "<none>"}): $coverFile",
+                "已直接推送插件封面到 PlaybackMonitor(${update.parameterCount}p, sourceId=${currentTrack?.id ?: "<none>"}, " +
+                    "serviceSynced=$serviceUpdated): $coverFile",
             )
             true
         }.onFailure { error ->
             logger.warn(TAG, "直接推送封面到 PlaybackMonitor 失败，回退宿主刷新", error)
         }.getOrDefault(false)
     }
+
+    private fun schedulePlaybackCoverAndSmtcSync(
+        coverFile: Path,
+        expectedEpoch: Long,
+        expectedTrackId: String?,
+    ) {
+        runCatching {
+            smtcSyncExecutor.execute {
+                if (!installed.get() || !overrideEnabled.get()) return@execute
+                if (playbackEpoch.get() != expectedEpoch) return@execute
+                val active = currentTrack
+                if (!expectedTrackId.isNullOrBlank() && active != null &&
+                    active.id.isNotBlank() && active.id != expectedTrackId
+                ) {
+                    return@execute
+                }
+                pushCoverToPlaybackMonitor(coverFile)
+            }
+        }
+    }
+
+    /**
+     * 在宿主 PlaybackService.imageBitmapOwnerLock 保护下，将新的 RefCountedImageBitmap 写入
+     * PlaybackService.imageBitmapOwner，并安全关闭旧 owner（引用计数归零后由宿主自动释放底层 Skia 内存）。
+     */
+    private fun syncPlaybackServiceImageBitmapOwner(loader: ClassLoader, newOwner: Any): Boolean =
+        runCatching {
+            val service = resolvePlaybackServiceInstance(loader) ?: return false
+            val serviceClass = service.javaClass
+            val lockField = serviceClass.getDeclaredField("imageBitmapOwnerLock").apply { trySetAccessible() }
+            val ownerField = serviceClass.getDeclaredField("imageBitmapOwner").apply { trySetAccessible() }
+            val lock = lockField.get(service) ?: service
+            val oldOwner: Any?
+            synchronized(lock) {
+                oldOwner = ownerField.get(service)
+                if (oldOwner === newOwner) return true
+                ownerField.set(service, newOwner)
+            }
+            if (oldOwner is AutoCloseable) {
+                runCatching { oldOwner.close() }
+            }
+            true
+        }.onFailure { err ->
+            logger.debug(TAG, "同步 PlaybackService.imageBitmapOwner 跳过: ${err.message}")
+        }.getOrDefault(false)
+
+    /**
+     * 异步触发宿主 PlaybackService.updateJMTC(currentPiscesMediaItem)，通过宿主原生的
+     * JmtcCoverFileCache + JmtcManager 将当前 Apple Music 封面安全写入本地缓存文件并推送到 Windows SMTC。
+     */
+    private fun triggerPlaybackServiceJmtcUpdateAsync(
+        loader: ClassLoader,
+        expectedEpoch: Long,
+        expectedTrackId: String?,
+        coverFile: Path,
+    ) {
+        runCatching {
+            smtcSyncExecutor.execute {
+                if (!installed.get() || !overrideEnabled.get()) return@execute
+                if (playbackEpoch.get() != expectedEpoch) return@execute
+                runCatching {
+                    val service = resolvePlaybackServiceInstance(loader) ?: return@runCatching
+                    val monitorClass = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitor", false, loader)
+                    val monitor = monitorClass.getField("INSTANCE").get(null)
+                    val mediaItemFlow = monitorClass.getMethod("getMediaItem").invoke(monitor) ?: return@runCatching
+                    val stateFlowClass = Class.forName("kotlinx.coroutines.flow.StateFlow", false, loader)
+                    val piscesMediaItem = stateFlowClass.getMethod("getValue").invoke(mediaItemFlow)
+                        ?: return@runCatching
+
+                    val piscesClass = Class.forName("com.xuncorp.pisces.PiscesMediaItem", false, loader)
+                    val updateJmtcMethod = service.javaClass.declaredMethods.firstOrNull { method ->
+                        method.name == "updateJMTC" &&
+                            method.parameterCount == 2 &&
+                            method.parameterTypes[0].isAssignableFrom(piscesClass) &&
+                            Continuation::class.java.isAssignableFrom(method.parameterTypes[1])
+                    } ?: return@runCatching
+                    updateJmtcMethod.trySetAccessible()
+
+                    val continuation = object : Continuation<Unit> {
+                        override val context: CoroutineContext = Dispatchers.IO
+                        override fun resumeWith(result: Result<Unit>) {
+                            result.onFailure { err ->
+                                logger.debug(TAG, "宿主 updateJMTC 异步执行失败: ${err.message}")
+                            }
+                        }
+                    }
+                    updateJmtcMethod.invoke(service, piscesMediaItem, continuation)
+                    logger.debug(
+                        TAG,
+                        "已触发宿主 updateJMTC 同步 Windows SMTC 封面 (trackId=${expectedTrackId ?: "<none>"}): ${coverFile.fileName}",
+                    )
+                }.onFailure { err ->
+                    logger.debug(TAG, "触发宿主 updateJMTC 跳过: ${err.message}")
+                }
+            }
+        }
+    }
+
+    private fun resolvePlaybackServiceInstance(loader: ClassLoader): Any? =
+        runCatching {
+            val controllerClass = Class.forName("com.xuncorp.voxzen.service.PlaybackController", false, loader)
+            val controller = controllerClass.getField("INSTANCE").get(null)
+            val getter = controllerClass.declaredMethods.firstOrNull { method ->
+                method.parameterCount == 0 &&
+                    method.returnType.name == "com.xuncorp.voxzen.service.PlaybackService"
+            } ?: return null
+            getter.trySetAccessible()
+            getter.invoke(controller)
+        }.getOrNull()
 
     /**
      * 请求宿主重新解码当前播放封面。
@@ -1087,6 +1256,7 @@ class SpwCoverDisplayAdapter(
         invalidateHostCompositions()
         refreshHostCurrentCover()
         amllCompatBridge.close()
+        runCatching { smtcSyncExecutor.shutdownNow() }
         logger.info(TAG, "已释放全部主界面封面 Hook，恢复宿主原始封面显示逻辑")
     }
 
@@ -1147,6 +1317,7 @@ class SpwCoverDisplayAdapter(
 
         private val PIXEL_DIMENSION_REGEX = Regex("px=(\\d+)")
         private val BYPASS_COVER_HOOK = ThreadLocal<Boolean>()
+        private val PUSHING_OWN_COVER = ThreadLocal<Boolean>()
 
         fun normalizePathKey(path: String): String =
             path.trim().replace('/', '\\').lowercase()
