@@ -11,6 +11,7 @@ import com.applemusic.covermatcher.diagnostics.PluginLogger
 import com.applemusic.covermatcher.domain.MatchingEngine
 import com.applemusic.covermatcher.provider.AppleMusicSearchProvider
 import com.applemusic.covermatcher.provider.ArtworkDownloader
+import com.applemusic.covermatcher.shared.CoverResolver
 import com.applemusic.covermatcher.storage.CoverDatabase
 import com.applemusic.covermatcher.storage.CoverFileStore
 import com.applemusic.covermatcher.storage.CoverMappingRepository
@@ -60,6 +61,18 @@ object PluginRuntime {
             resolver = repository,
         )
 
+        val coverResolver = CoverResolver(
+            repository = repository,
+            isOverrideEnabled = { displayAdapter.isOverrideEnabled() },
+            logger = logger,
+        )
+
+        val sharedCoverBridge = SharedCoverLibraryBridge(
+            coverResolver = coverResolver,
+            isOverrideEnabled = { displayAdapter.isOverrideEnabled() },
+            logger = logger,
+        )
+
         val searchProvider = AppleMusicSearchProvider(
             searchCache = searchCache,
             logger = logger,
@@ -74,6 +87,7 @@ object PluginRuntime {
             configManager = runCatching { WorkshopApi.manager.createConfigManager() }.getOrNull(),
             onSettingsApplied = { updated ->
                 displayAdapter.setOverrideEnabled(updated.overrideMainPlayerCover)
+                coverResolver.invalidateCache("settings-updated")
                 displayAdapter.setAmllCompatModeEnabled(updated.amllCompatModeEnabled)
                 searchProvider.preferredStorefront = updated.preferredStorefront
                 searchProvider.optionalDeveloperToken = updated.optionalDeveloperToken
@@ -87,6 +101,7 @@ object PluginRuntime {
             logger = logger,
             onMappingMutated = {
                 UiImageMemoryCache.clear()
+                coverResolver.invalidateCache("cover-mapping-mutated")
                 displayAdapter.invalidateCoverCache()
             },
         )
@@ -121,6 +136,7 @@ object PluginRuntime {
             logger = logger,
             onMappingsMutated = {
                 UiImageMemoryCache.clear()
+                coverResolver.invalidateCache("batch-mappings-mutated")
                 displayAdapter.invalidateCoverCache()
             },
         )
@@ -143,6 +159,7 @@ object PluginRuntime {
                             if (displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
                                 val applied = autoMatchService.matchSingleTrackSilentlyIfMissing(track)
                                 if (applied && displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
+                                    coverResolver.invalidateCache("auto-match-track")
                                     displayAdapter.invalidateCoverCache()
                                 }
                             }
@@ -183,6 +200,7 @@ object PluginRuntime {
         fun start() {
             logger.info("PluginRuntime", "启动 Apple Music Cover Matcher v${context.pluginVersion} (SPW ${context.spwVersion})")
             displayAdapter.install()
+            sharedCoverBridge.install()
             playbackAdapter.start()
             captionEntry.startAsync()
             registerShortcutIfPermitted()
@@ -193,6 +211,7 @@ object PluginRuntime {
                 if (libraryAdapter.hasReadPermission()) {
                     libraryAdapter.loadAllLibraryTracks().onSuccess { tracks ->
                         repository.syncLibraryTracks(tracks)
+                        coverResolver.invalidateCache("library-synced")
                         displayAdapter.notifyLibraryMappingsSynced()
                         autoMatchService.recoverPersistedItems(tracks)
                     }
@@ -236,6 +255,7 @@ object PluginRuntime {
                 playbackAdapter,
                 autoMatchService,
                 settingsStore,
+                sharedCoverBridge,
                 displayAdapter,
                 database,
             )

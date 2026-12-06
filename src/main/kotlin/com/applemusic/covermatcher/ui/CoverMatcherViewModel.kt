@@ -18,6 +18,7 @@ import com.applemusic.covermatcher.integration.SpwPlaybackAdapter
 import com.applemusic.covermatcher.provider.ArtworkDownloader
 import com.applemusic.covermatcher.storage.CoverFileStore
 import com.applemusic.covermatcher.storage.CoverMappingRepository
+import com.applemusic.covermatcher.storage.DataDirectoryResolver
 import com.applemusic.covermatcher.storage.SearchCache
 import com.applemusic.covermatcher.ui.theme.ThemePreference
 import com.xuncorp.spw.workshop.api.PluginContext
@@ -590,12 +591,31 @@ class CoverMatcherViewModel(
 
     fun openDataFolderInExplorer() {
         uiScope.launch {
-            runCatching {
-                if (Desktop.isDesktopSupported()) {
-                    Desktop.getDesktop().open(fileStore.dataRoot.toFile())
+            val resolved = DataDirectoryResolver.resolvePhysicalPathForExplorer(
+                logicalPath = fileStore.dataRoot,
+                context = pluginContext,
+            )
+            val targetDir = resolved.physicalPath
+            logger.info(
+                "CoverMatcherViewModel",
+                "打开独立封面数据目录: logical=${fileStore.dataRoot} physical=$targetDir msixRedirect=${resolved.isMsixRedirected}",
+            )
+            val openedViaDesktop = runCatching {
+                if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.OPEN)) {
+                    Desktop.getDesktop().open(targetDir.toFile())
+                    true
+                } else {
+                    false
                 }
-            }.onFailure {
-                notifyBanner("打开目录失败，路径为: ${fileStore.dataRoot}")
+            }.getOrDefault(false)
+
+            if (!openedViaDesktop) {
+                runCatching {
+                    ProcessBuilder("explorer.exe", targetDir.toAbsolutePath().toString()).start()
+                }.onFailure { err ->
+                    logger.warn("CoverMatcherViewModel", "打开独立封面数据目录失败: $targetDir", err)
+                    notifyBanner("无法自动打开目录，请手动前往：$targetDir（原因：${err.message ?: "未知错误"}）")
+                }
             }
         }
     }

@@ -9,6 +9,7 @@ import java.lang.classfile.ClassFile
 import java.lang.classfile.CodeElement
 import java.lang.classfile.instruction.ConstantInstruction
 import java.lang.classfile.instruction.InvokeInstruction
+import java.lang.classfile.instruction.StoreInstruction
 import java.lang.reflect.Field
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
@@ -42,6 +43,7 @@ class SpwHostCoverTargets(
     val audioCoverImageMethod: Method? = null,
     val audioCoverGetVriMethod: Method? = null,
     val listCoverCallSites: List<ListCoverCallSite> = emptyList(),
+    val supportsMethodHookReturnOverride: Boolean = true,
 ) {
     data class ComposableCallSite(
         val ownerClass: String,
@@ -78,17 +80,25 @@ class SpwHostCoverTargets(
                 add("TagParser 封面解码方法未找到（宿主版本可能变更或处于纯 API 环境）")
             }
             if (libraryGetCoverById != null) {
-                add("Library.getCoverById 封面字节接口已就绪: ${libraryGetCoverById.declaringClass.name}.${libraryGetCoverById.name}(String)")
+                if (supportsMethodHookReturnOverride) {
+                    add("Library.getCoverById 封面字节接口已就绪: ${libraryGetCoverById.declaringClass.name}.${libraryGetCoverById.name}(String)")
+                } else {
+                    add("Library.getCoverById 保持原生透传（保护第三方统计/扩展插件封面读取兼容）")
+                }
             } else {
                 add("Library.getCoverById 接口未就绪")
             }
             if (tagParserReadImageBytes.isNotEmpty()) {
-                add(
-                    "TagParser 字节封面读取方法已就绪: " +
-                        tagParserReadImageBytes.joinToString("; ") {
-                            "${it.declaringClass.name}.${it.name}(com.xuncorp.spc.v.Vri) -> byte[]"
-                        },
-                )
+                if (supportsMethodHookReturnOverride) {
+                    add(
+                        "TagParser 字节封面读取方法已就绪: " +
+                            tagParserReadImageBytes.joinToString("; ") {
+                                "${it.declaringClass.name}.${it.name}(com.xuncorp.spc.v.Vri) -> byte[]"
+                            },
+                    )
+                } else {
+                    add("TagParser 字节封面读取保持原生透传（规避宿主 WorkshopMethodAdvice 返回值丢失缺陷）")
+                }
             } else {
                 add("TagParser 字节封面读取方法未找到（底部栏/列表 Coil 封面链路可能无法覆盖）")
             }
@@ -275,6 +285,8 @@ class SpwHostCoverTargets(
                 }
             }
 
+            val supportsReturnOverride = inspectMethodHookReturnOverrideSupport(hostClassLoader, logger)
+
             return SpwHostCoverTargets(
                 tagParserReadImage = tagParserMethod,
                 tagParserSingleton = tagParserInstance,
@@ -289,7 +301,53 @@ class SpwHostCoverTargets(
                 audioCoverImageMethod = audioCoverImageMethod,
                 audioCoverGetVriMethod = audioCoverGetVriMethod,
                 listCoverCallSites = listCoverCallSites,
+                supportsMethodHookReturnOverride = supportsReturnOverride,
             )
+        }
+
+        /**
+         * 检测 SPW 宿主 `WorkshopMethodAdvice.exit` 是否真正将 `MethodHookParam.getResult()`
+         * 写回 `@Advice.Return` 参数槽 1（`astore 1`）。
+         *
+         * 在 SPW 1.19.3 / 1.20.0 中，宿主 R8/ProGuard 将 `returnValue = frame.getResult()` 优化为 `pop`，
+         * 导致所有非 void 方法的 `MethodHook.before() { call.setResult(x) }` 跳过原方法体后永远返回 `null`，
+         * 进而破坏所有第三方插件（SPW-Listen-Stats、SPW-island、salt-artist 等）对
+         * `WorkshopApi.library.getCoverById` 的正常调用。
+         */
+        internal fun inspectMethodHookReturnOverrideSupport(
+            hostClassLoader: ClassLoader,
+            logger: PluginLogger? = null,
+        ): Boolean {
+            val resource = "com/xuncorp/voxzen/workshop/hooks/WorkshopMethodAdvice.class"
+            val bytes = runCatching {
+                hostClassLoader.getResourceAsStream(resource)?.use { it.readAllBytes() }
+            }.getOrNull() ?: return true
+            return runCatching {
+                val supported = checkAdviceExitWritesReturnSlot(bytes)
+                if (!supported) {
+                    logger?.info(
+                        TAG,
+                        "检测到宿主 WorkshopMethodAdvice.exit 未写回 @Advice.Return 槽位，将保持 Library.getCoverById 与 TagParser.readImageToByteArray 原生透传以兼容第三方插件",
+                    )
+                }
+                supported
+            }.getOrDefault(true)
+        }
+
+        internal fun checkAdviceExitWritesReturnSlot(classBytes: ByteArray): Boolean {
+            val model = ClassFile.of().parse(classBytes)
+            val exitMethod = model.methods().firstOrNull { method ->
+                method.methodName().stringValue() == "exit" &&
+                    method.methodType().stringValue() ==
+                    "(Lcom/xuncorp/voxzen/workshop/hooks/WorkshopMethodFrame;Ljava/lang/Object;Ljava/lang/Throwable;)V"
+            } ?: return true
+            val code = exitMethod.code().orElse(null) ?: return true
+            for (element in code) {
+                if (element is StoreInstruction && element.slot() == 1) {
+                    return true
+                }
+            }
+            return false
         }
 
         private fun discoverFullScreenCover(

@@ -7,6 +7,7 @@ import com.applemusic.covermatcher.domain.CoverScope
 import com.applemusic.covermatcher.domain.LocalTrack
 import com.applemusic.covermatcher.domain.MatchConfidence
 import com.applemusic.covermatcher.domain.ScoredCandidate
+import com.applemusic.covermatcher.domain.TrackIdentity
 import com.applemusic.covermatcher.integration.SpwCoverDisplayAdapter
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -149,6 +150,99 @@ class CoverMappingRepository(
 
         // 3. 均不存在或物理文件缺失时返回 null，宿主回退原始封面
         return null
+    }
+
+    /**
+     * 供统一封面数据访问层（CoverResolver）使用的结构化查询结果。
+     */
+    sealed interface SharedLookupResult {
+        data class Matched(
+            val file: SpwCoverDisplayAdapter.ResolvedCoverFile,
+            val scope: CoverScope,
+            val albumKey: String?,
+        ) : SharedLookupResult
+
+        data object UserExcluded : SharedLookupResult
+
+        data object NotFound : SharedLookupResult
+    }
+
+    /**
+     * 按歌曲唯一 ID / 路径 / 专辑唯一键 / 专辑元数据解析已匹配封面。
+     *
+     * 优先级严格遵守：
+     * 1. 用户主动删除/排除状态（UserExcluded，直接返回，绝不触发搜索或恢复覆盖）；
+     * 2. 单曲独立覆盖（TRACK_OVERRIDE）；
+     * 3. 专辑默认封面（ALBUM_DEFAULT，优先使用稳定 trackId/path 关联的 albumKey；
+     *    仅当按专辑元数据查询时，严格要求专辑名与艺术家同时非空，防止不同艺术家的同名专辑误匹配）；
+     * 4. 未命中（NotFound）。
+     */
+    fun lookupSharedCover(
+        trackId: String? = null,
+        songPath: String? = null,
+        albumKey: String? = null,
+        album: String? = null,
+        albumArtist: String? = null,
+        artist: String? = null,
+        preferThumbnail: Boolean = false,
+    ): SharedLookupResult {
+        val cleanId = trackId?.trim()?.takeIf(String::isNotBlank)
+        val pathVariants = songPath?.takeIf(String::isNotBlank)?.let(::pathVariants).orEmpty()
+
+        // 1. 优先检查用户主动删除/排除记录
+        if (isTrackExcludedResolved(cleanId, pathVariants)) {
+            return SharedLookupResult.UserExcluded
+        }
+
+        // 2. 单曲级独立覆盖
+        val trackOverride = (cleanId?.let { trackOverrideBySpwId[it] })
+            ?: pathVariants.firstNotNullOfOrNull { trackOverrideByPath[it] }
+            ?: (cleanId?.let { fingerprintBySpwId[it] }?.let { trackOverrideByFingerprint[it] })
+            ?: pathVariants.firstNotNullOfOrNull { key ->
+                fingerprintByPath[key]?.let { trackOverrideByFingerprint[it] }
+            }
+
+        if (trackOverride != null) {
+            resolveVerifiedCoverFile(trackOverride, preferThumbnail = preferThumbnail)?.let { file ->
+                return SharedLookupResult.Matched(
+                    file = file,
+                    scope = CoverScope.TRACK_OVERRIDE,
+                    albumKey = cleanId?.let { albumKeyBySpwId[it] }
+                        ?: pathVariants.firstNotNullOfOrNull { albumKeyByPath[it] },
+                )
+            }
+        }
+
+        // 3. 专辑级默认封面：优先使用曲目已绑定的稳定 albumKey
+        val resolvedAlbumKey = (cleanId?.let { albumKeyBySpwId[it] })
+            ?: pathVariants.firstNotNullOfOrNull { albumKeyByPath[it] }
+            ?: albumKey?.trim()?.takeIf(String::isNotBlank)
+            ?: run {
+                val cleanAlbum = album?.trim().orEmpty()
+                val cleanArtist = albumArtist?.trim()?.takeIf(String::isNotBlank)
+                    ?: artist?.trim().orEmpty()
+                // 严格要求专辑名与艺术家均非空，避免不同艺术家的同名专辑串图
+                if (cleanAlbum.isNotBlank() && cleanArtist.isNotBlank()) {
+                    TrackIdentity.computeAlbumKey(cleanAlbum, cleanArtist)
+                } else {
+                    null
+                }
+            }
+
+        if (resolvedAlbumKey != null) {
+            val albumDefault = albumDefaultByKey[resolvedAlbumKey]
+            if (albumDefault != null) {
+                resolveVerifiedCoverFile(albumDefault, preferThumbnail = preferThumbnail)?.let { file ->
+                    return SharedLookupResult.Matched(
+                        file = file,
+                        scope = CoverScope.ALBUM_DEFAULT,
+                        albumKey = resolvedAlbumKey,
+                    )
+                }
+            }
+        }
+
+        return SharedLookupResult.NotFound
     }
 
     /**

@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "com.applemusic.covermatcher"
-version = "1.0.4"
+version = "1.0.5"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25

@@ -310,9 +310,12 @@ class SpwCoverDisplayAdapter(
                 )
             }
 
-            // Hook 1b: TagParser.readImageToByteArray(Vri) / readImageToByteArrayOrThrow(Vri) -> byte[]
-            // 覆盖底部播放栏与列表的 Coil AudioCoverFetcher/CoverFetcher 链路。
-            targets.tagParserReadImageBytes.forEach { byteMethod ->
+            // Hook 1b: TagParser.readImageToByteArray(Vri) -> byte[]
+            // 仅当宿主 WorkshopMethodAdvice.exit 支持 MethodHook.setResult 返回值写回时才注册；
+            // 否则跳过注册，避免 SPW 1.19.3/1.20.0 宿主 R8 缺陷导致 WorkshopApi.library.getCoverById 返回 null，
+            // 破坏 SPW-Listen-Stats、SPW-island、salt-artist 等第三方插件的专辑封面加载。
+            if (targets.supportsMethodHookReturnOverride) {
+                targets.tagParserReadImageBytes.forEach { byteMethod ->
                 runCatching {
                     val handle = WorkshopApi.hookRegistrar.hookMethod(
                         className = byteMethod.declaringClass.name,
@@ -365,6 +368,7 @@ class SpwCoverDisplayAdapter(
                     byteCoverHookCount++
                 }.onFailure { error ->
                     logger.warn(TAG, "注册字节封面 Hook 失败 (${byteMethod.name})，已跳过", error)
+                }
                 }
             }
 
@@ -427,9 +431,10 @@ class SpwCoverDisplayAdapter(
             }
 
             // Hook 2: WorkshopApi.library.getCoverById(String) -> CompletionStage<ByteArray?>
-            // 当 AMLL 兼容模式开启时放行原生 getCoverById，由 AmllCompatBridge 直接通过 AMLL 自身的
-            // CoverPaletteReader.decode + cache 同步，并由 Hook 1b 覆盖底层字节读取。
-            targets.libraryGetCoverById?.let { getCoverMethod ->
+            // 同样受 supportsMethodHookReturnOverride 保护：若宿主无法写回 MethodHook 返回值，
+            // 必须放行原生 getCoverById，确保所有第三方插件能正常读取专辑封面。
+            if (targets.supportsMethodHookReturnOverride) {
+                targets.libraryGetCoverById?.let { getCoverMethod ->
                 handles += WorkshopApi.hookRegistrar.hookMethod(
                     className = getCoverMethod.declaringClass.name,
                     methodName = getCoverMethod.name,
@@ -464,6 +469,7 @@ class SpwCoverDisplayAdapter(
                         }
                     },
                 )
+                }
             }
 
             // Hook 3: 曲库歌曲列表 / 搜索列表 / 歌单列表 / 专辑卡片 / 专辑详情头图 (AudioCoverImage)
@@ -563,9 +569,16 @@ class SpwCoverDisplayAdapter(
         if (trackId.isBlank() || !WorkshopApi.manager.isPermissionGranted(PluginPermission.LIBRARY_READ)) {
             return CompletableFuture.completedFuture(null)
         }
+        val cleanId = trackId.trim()
         BYPASS_COVER_HOOK.set(true)
+        enterTrackBypass(cleanId)
         return try {
-            WorkshopApi.library.getCoverById(trackId)
+            WorkshopApi.library.getCoverById(cleanId).whenComplete { _, _ ->
+                exitTrackBypass(cleanId)
+            }
+        } catch (t: Throwable) {
+            exitTrackBypass(cleanId)
+            throw t
         } finally {
             BYPASS_COVER_HOOK.remove()
         }
@@ -1165,6 +1178,34 @@ class SpwCoverDisplayAdapter(
             } else {
                 "AlbumOrDetail"
             }
+
+        private val BYPASSED_TRACK_IDS = ConcurrentHashMap<String, AtomicInteger>()
+
+        internal fun enterTrackBypass(trackId: String) {
+            val cleanId = trackId.trim()
+            if (cleanId.isBlank()) return
+            BYPASSED_TRACK_IDS.compute(cleanId) { _, existing ->
+                (existing ?: AtomicInteger(0)).apply { incrementAndGet() }
+            }
+        }
+
+        internal fun exitTrackBypass(trackId: String) {
+            val cleanId = trackId.trim()
+            if (cleanId.isBlank()) return
+            BYPASSED_TRACK_IDS.compute(cleanId) { _, existing ->
+                if (existing == null || existing.decrementAndGet() <= 0) null else existing
+            }
+        }
+
+        internal fun isTrackBypassed(trackId: String): Boolean {
+            if (BYPASS_COVER_HOOK.get() == true) return true
+            val cleanId = trackId.trim()
+            if (cleanId.isBlank()) return false
+            return (BYPASSED_TRACK_IDS[cleanId]?.get() ?: 0) > 0
+        }
+
+        internal fun isBypassedOnCurrentThread(): Boolean =
+            BYPASS_COVER_HOOK.get() == true
 
         internal fun resolveRequestedDecodeSizePx(size: Any?, defaultMask: Int): Int {
             val defaultSize = if ((defaultMask and DEFAULT_MASK_CONTENT_SCALE) != 0) {
