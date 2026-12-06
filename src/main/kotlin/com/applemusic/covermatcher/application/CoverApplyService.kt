@@ -197,9 +197,10 @@ class CoverApplyService(
 
     /**
      * 清除单曲级独立覆盖，恢复显示所属专辑默认封面（若无专辑默认封面则回退 SPW 原始封面）。
+     * 该操作不记录用户排除状态（用于“恢复专辑默认封面”）。
      */
     fun restoreTrackToAlbumDefault(fingerprintKey: String): Boolean {
-        val removed = repository.removeTrackOverride(fingerprintKey)
+        val removed = repository.removeTrackOverride(fingerprintKey, recordExclusion = false)
         if (removed) {
             logger?.info("CoverApplyService", "已移除单曲覆盖 ($fingerprintKey)，恢复默认封面层级")
             onMappingMutated()
@@ -208,25 +209,52 @@ class CoverApplyService(
     }
 
     /**
-     * 删除某张专辑的独立默认封面映射，使该专辑下无单曲覆盖的歌曲全部恢复 SPW 原始封面。
+     * 用户主动删除单曲封面关联：清除单曲覆盖并持久化记录用户排除状态，
+     * 恢复原始专辑封面，且重启插件/播放器后不再自动恢复覆盖。
      */
-    fun removeAlbumDefaultCover(albumKey: String): Boolean {
-        val removed = repository.removeAlbumMapping(albumKey)
+    fun deleteTrackCoverMapping(fingerprintKey: String, fallbackTrack: LocalTrack? = null): Boolean {
+        val removed = repository.removeTrackOverride(
+            fingerprintKey = fingerprintKey,
+            recordExclusion = true,
+            fallbackTrack = fallbackTrack,
+        )
         if (removed) {
-            logger?.info("CoverApplyService", "已删除专辑默认封面映射 ($albumKey)，恢复宿主原始封面")
+            logger?.info("CoverApplyService", "已删除单曲封面关联并持久化排除状态 ($fingerprintKey)")
             onMappingMutated()
         }
         return removed
     }
 
     /**
-     * 恢复指定歌曲至宿主原始封面（同时移除其单曲覆盖与所属专辑默认映射，或仅单曲）。
+     * 删除某张专辑的独立默认封面映射，并将该专辑下已知曲目持久化标记为用户主动排除，
+     * 恢复 SPW 原始封面，重启后不再自动恢复覆盖。
+     */
+    fun removeAlbumDefaultCover(albumKey: String, relatedTracks: List<LocalTrack> = emptyList()): Boolean {
+        val removed = repository.removeAlbumMapping(
+            albumKey = albumKey,
+            recordExclusion = true,
+            relatedTracks = relatedTracks,
+        )
+        if (removed) {
+            logger?.info("CoverApplyService", "已删除专辑默认封面映射并持久化排除状态 ($albumKey)，恢复宿主原始封面")
+            onMappingMutated()
+        }
+        return removed
+    }
+
+    /**
+     * 恢复指定歌曲至宿主原始封面并持久化记录用户主动排除状态。
      */
     fun removeEffectiveCoverForTrack(track: LocalTrack, includeAlbumDefault: Boolean = false): Int {
         val fp = listOf(track.identity.fingerprintKey)
         val ak = if (includeAlbumDefault) listOfNotNull(track.identity.albumKey) else emptyList()
-        val count = repository.batchRemoveMappings(fp, ak)
-        if (count > 0) onMappingMutated()
+        val count = repository.batchRemoveMappings(
+            trackFingerprintKeys = fp,
+            albumKeys = ak,
+            recordExclusion = true,
+            libraryTracks = listOf(track),
+        )
+        if (count > 0 || repository.isTrackExcluded(track)) onMappingMutated()
         return count
     }
 

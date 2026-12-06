@@ -11,7 +11,7 @@ plugins {
 }
 
 group = "com.applemusic.covermatcher"
-version = "1.0.3"
+version = "1.0.4"
 
 java {
     sourceCompatibility = JavaVersion.VERSION_25
@@ -81,7 +81,7 @@ spmod {
     PluginClass = "com.applemusic.covermatcher.integration.AppleMusicCoverPlugin"
     PluginId = "com.applemusic.covermatcher"
     PluginName = "Apple Music Cover Matcher"
-    PluginProvider = "AppleMusicCoverMatcher"
+    PluginProvider = "KylinZhangQAQ"
     PluginVersion = project.version.toString()
     PluginDescription = "Apple Music 高清封面匹配与管理插件"
     PluginOpenSourceUrl = "https://github.com/KylinZhangQAQ/apple-music-cover-matcher"

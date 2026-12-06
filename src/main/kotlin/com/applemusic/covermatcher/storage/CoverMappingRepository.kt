@@ -29,14 +29,20 @@ class CoverMappingRepository(
     private val database: CoverDatabase,
     private val fileStore: CoverFileStore,
     private val logger: PluginLogger? = null,
-) : SpwCoverDisplayAdapter.CoverPathResolver {
+) : SpwCoverDisplayAdapter.CoverPathResolver, SpwCoverDisplayAdapter.FastThumbnailResolver {
 
     data class RepositorySnapshot(
         val albumMappings: List<ActiveCoverMapping> = emptyList(),
         val trackMappings: List<ActiveCoverMapping> = emptyList(),
         val trackStatuses: Map<String, CoverDatabase.TrackStatusRow> = emptyMap(),
+        val excludedTracks: Map<String, CoverDatabase.ExcludedTrackRow> = emptyMap(),
         val recentHistory: List<CoverDatabase.MatchHistoryRecord> = emptyList(),
         val uniqueAssetCount: Int = 0,
+    )
+
+    private data class CachedMappingFiles(
+        val coverFile: SpwCoverDisplayAdapter.ResolvedCoverFile?,
+        val thumbnailFile: SpwCoverDisplayAdapter.ResolvedCoverFile?,
     )
 
     private val trackOverrideByFingerprint = ConcurrentHashMap<String, ActiveCoverMapping>()
@@ -49,11 +55,61 @@ class CoverMappingRepository(
     private val fingerprintByPath = ConcurrentHashMap<String, String>()
     private val fingerprintBySpwId = ConcurrentHashMap<String, String>()
 
+    // 用户主动删除/排除的曲目内存索引（与 SQLite user_excluded_tracks 保持同步）
+    private val excludedByFingerprint = ConcurrentHashMap<String, CoverDatabase.ExcludedTrackRow>()
+    private val excludedBySpwId = ConcurrentHashMap<String, CoverDatabase.ExcludedTrackRow>()
+    private val excludedByPath = ConcurrentHashMap<String, CoverDatabase.ExcludedTrackRow>()
+
+    // 预校验的物理文件元信息缓存（避免在 Compose UI 滚动主线程执行 Files.isRegularFile / getLastModifiedTime）
+    private val verifiedFilesByMappingKey = ConcurrentHashMap<String, CachedMappingFiles>()
+    private val resolvedListPathCache = ConcurrentHashMap<String, java.util.Optional<SpwCoverDisplayAdapter.ResolvedCoverFile>>()
+
     private val mutableSnapshot = MutableStateFlow(RepositorySnapshot())
     val snapshot: StateFlow<RepositorySnapshot> = mutableSnapshot.asStateFlow()
 
     init {
         reloadIndexFromDatabase()
+    }
+
+    /**
+     * 判断曲目是否处于用户主动删除/排除状态。
+     */
+    fun isTrackExcluded(track: LocalTrack): Boolean =
+        findExclusionForTrack(track) != null
+
+    fun excludedAtForTrack(track: LocalTrack): Long? =
+        findExclusionForTrack(track)?.excludedAtEpochMs
+
+    private fun findExclusionForTrack(track: LocalTrack): CoverDatabase.ExcludedTrackRow? {
+        val id = track.identity
+        excludedByFingerprint[id.fingerprintKey]?.let { return it }
+        if (id.spwTrackId.isNotBlank()) {
+            excludedBySpwId[id.spwTrackId]?.let { return it }
+        }
+        if (id.normalizedPath.isNotBlank()) {
+            for (variant in pathVariants(id.normalizedPath)) {
+                excludedByPath[variant]?.let { return it }
+            }
+        }
+        return null
+    }
+
+    fun isTrackExcluded(trackId: String?, songPath: String?): Boolean {
+        val cleanId = trackId?.trim()?.takeIf(String::isNotBlank)
+        if (cleanId != null) {
+            if (excludedBySpwId.containsKey(cleanId)) return true
+            fingerprintBySpwId[cleanId]?.let { fp ->
+                if (excludedByFingerprint.containsKey(fp)) return true
+            }
+        }
+        val variants = songPath?.takeIf(String::isNotBlank)?.let(::pathVariants).orEmpty()
+        for (variant in variants) {
+            if (excludedByPath.containsKey(variant)) return true
+            fingerprintByPath[variant]?.let { fp ->
+                if (excludedByFingerprint.containsKey(fp)) return true
+            }
+        }
+        return false
     }
 
     /**
@@ -63,6 +119,11 @@ class CoverMappingRepository(
         val cleanId = trackId?.trim()?.takeIf(String::isNotBlank)
         val pathVariants = songPath?.takeIf(String::isNotBlank)?.let(::pathVariants).orEmpty()
 
+        // 0. 用户主动删除/排除的曲目直接返回 null，强制保持原始封面
+        if (isTrackExcludedResolved(cleanId, pathVariants)) {
+            return null
+        }
+
         // 1. 优先查询单曲级覆盖封面
         val trackOverride = (cleanId?.let { trackOverrideBySpwId[it] })
             ?: pathVariants.firstNotNullOfOrNull { trackOverrideByPath[it] }
@@ -71,8 +132,8 @@ class CoverMappingRepository(
                 fingerprintByPath[key]?.let { trackOverrideByFingerprint[it] }
             }
 
-        if (trackOverride != null && Files.isRegularFile(trackOverride.absoluteCoverPath)) {
-            return trackOverride.absoluteCoverPath
+        if (trackOverride != null) {
+            resolveVerifiedCoverFile(trackOverride, preferThumbnail = false)?.let { return it.path }
         }
 
         // 2. 次优查询所属专辑级默认封面
@@ -81,13 +142,94 @@ class CoverMappingRepository(
 
         if (albumKey != null) {
             val albumDefault = albumDefaultByKey[albumKey]
-            if (albumDefault != null && Files.isRegularFile(albumDefault.absoluteCoverPath)) {
-                return albumDefault.absoluteCoverPath
+            if (albumDefault != null) {
+                resolveVerifiedCoverFile(albumDefault, preferThumbnail = false)?.let { return it.path }
             }
         }
 
         // 3. 均不存在或物理文件缺失时返回 null，宿主回退原始封面
         return null
+    }
+
+    /**
+     * 专供歌曲列表/专辑网格 Compose UI 线程调用的零磁盘 I/O 快速解析入口：
+     * - O(1) 命中 resolvedListPathCache，避免滚动重组时重复执行 pathVariants 与 NTFS stat；
+     * - preferThumbnail=true 时优先返回预生成的 256x256 轻量缩略图，大幅降低滚动解码耗时与堆内存峰值。
+     */
+    override fun resolveListThumbnail(
+        songPath: String?,
+        preferThumbnail: Boolean,
+    ): SpwCoverDisplayAdapter.ResolvedCoverFile? {
+        if (songPath.isNullOrBlank()) return null
+        val cacheKey = (if (preferThumbnail) "T|" else "F|") + songPath
+        resolvedListPathCache[cacheKey]?.let { return it.orElse(null) }
+
+        val variants = pathVariants(songPath)
+        val resolved: SpwCoverDisplayAdapter.ResolvedCoverFile? = if (isTrackExcludedResolved(null, variants)) {
+            null
+        } else {
+            val trackOverride = variants.firstNotNullOfOrNull { trackOverrideByPath[it] }
+                ?: variants.firstNotNullOfOrNull { key ->
+                    fingerprintByPath[key]?.let { trackOverrideByFingerprint[it] }
+                }
+            if (trackOverride != null) {
+                resolveVerifiedCoverFile(trackOverride, preferThumbnail = preferThumbnail)
+            } else {
+                val albumKey = variants.firstNotNullOfOrNull { albumKeyByPath[it] }
+                val albumDefault = albumKey?.let { albumDefaultByKey[it] }
+                albumDefault?.let { resolveVerifiedCoverFile(it, preferThumbnail = preferThumbnail) }
+            }
+        }
+
+        if (resolvedListPathCache.size > MAX_LIST_RESOLVE_CACHE) {
+            resolvedListPathCache.clear()
+        }
+        resolvedListPathCache[cacheKey] = java.util.Optional.ofNullable(resolved)
+        return resolved
+    }
+
+    private fun isTrackExcludedResolved(cleanId: String?, pathVariants: List<String>): Boolean {
+        if (excludedByFingerprint.isEmpty()) return false
+        if (cleanId != null) {
+            if (excludedBySpwId.containsKey(cleanId)) return true
+            fingerprintBySpwId[cleanId]?.let { fp ->
+                if (excludedByFingerprint.containsKey(fp)) return true
+            }
+        }
+        for (variant in pathVariants) {
+            if (excludedByPath.containsKey(variant)) return true
+            fingerprintByPath[variant]?.let { fp ->
+                if (excludedByFingerprint.containsKey(fp)) return true
+            }
+        }
+        return false
+    }
+
+    private fun resolveVerifiedCoverFile(
+        mapping: ActiveCoverMapping,
+        preferThumbnail: Boolean,
+    ): SpwCoverDisplayAdapter.ResolvedCoverFile? {
+        val key = "${mapping.scope}:${mapping.targetKey}"
+        val cached = verifiedFilesByMappingKey[key]
+        if (cached != null) {
+            return if (preferThumbnail) {
+                cached.thumbnailFile ?: cached.coverFile
+            } else {
+                cached.coverFile
+            }
+        }
+        // 兜底（仅当映射刚写入且尚未缓存时）
+        val fallbackPath = if (preferThumbnail) {
+            mapping.absoluteThumbnailPath?.takeIf { Files.isRegularFile(it) }
+                ?: mapping.absoluteCoverPath.takeIf { Files.isRegularFile(it) }
+        } else {
+            mapping.absoluteCoverPath.takeIf { Files.isRegularFile(it) }
+        } ?: return null
+        return SpwCoverDisplayAdapter.ResolvedCoverFile(
+            path = fallbackPath,
+            normalizedPath = fallbackPath.toAbsolutePath().normalize().toString(),
+            lastModifiedMillis = runCatching { Files.getLastModifiedTime(fallbackPath).toMillis() }.getOrDefault(0L),
+        )
     }
 
     /**
@@ -130,13 +272,14 @@ class CoverMappingRepository(
      * 查询某首本地歌曲当前生效的封面映射记录详情（用于 UI 展示来源、尺寸、层级）。
      */
     fun resolveActiveMappingForTrack(track: LocalTrack): ActiveCoverMapping? {
+        if (isTrackExcluded(track)) return null
         val id = track.identity
         trackOverrideByFingerprint[id.fingerprintKey]
-            ?.takeIf { Files.isRegularFile(it.absoluteCoverPath) }
+            ?.takeIf { resolveVerifiedCoverFile(it, preferThumbnail = false) != null }
             ?.let { return it }
 
         id.albumKey?.let { key ->
-            albumDefaultByKey[key]?.takeIf { Files.isRegularFile(it.absoluteCoverPath) }
+            albumDefaultByKey[key]?.takeIf { resolveVerifiedCoverFile(it, preferThumbnail = false) != null }
         }?.let { return it }
 
         return null
@@ -227,6 +370,7 @@ class CoverMappingRepository(
                 nowMs = now,
             )
             for (track in relatedTracks) {
+                database.deleteExcludedTrack(conn, track.identity.fingerprintKey)
                 database.upsertTrackStatus(
                     conn = conn,
                     track = track,
@@ -300,6 +444,7 @@ class CoverMappingRepository(
                     createdAtEpochMs = now,
                 ),
             )
+            database.deleteExcludedTrack(conn, track.identity.fingerprintKey)
             database.upsertTrackMapping(
                 conn = conn,
                 track = track,
@@ -359,14 +504,42 @@ class CoverMappingRepository(
     }
 
     /**
-     * 删除单曲独立覆盖，自动恢复该曲目的专辑默认封面（若无专辑封面则恢复 SPW 原始封面）。
+     * 删除单曲独立覆盖。
+     * - recordExclusion = true：视为用户主动删除该曲目封面关联，持久化写入排除列表，
+     *   重启后绝不自动恢复，也不回退显示同专辑覆盖，直到用户主动点击「开始匹配未覆盖歌曲」或手动覆盖。
+     * - recordExclusion = false：仅移除单曲独立覆盖并回退到所属专辑默认封面（用于「恢复专辑默认封面」）。
      */
-    fun removeTrackOverride(fingerprintKey: String): Boolean {
+    fun removeTrackOverride(
+        fingerprintKey: String,
+        recordExclusion: Boolean = false,
+        fallbackTrack: LocalTrack? = null,
+    ): Boolean {
+        val now = System.currentTimeMillis()
         val orphans = mutableListOf<CoverAsset>()
         val deleted = database.inTransaction { conn ->
+            val exclusionRow = if (recordExclusion) {
+                database.findExcludedCandidatesByFingerprint(conn, fingerprintKey, now)
+                    ?: fallbackTrack?.toExcludedRow(now)
+                    ?: CoverDatabase.ExcludedTrackRow(
+                        fingerprintKey = fingerprintKey,
+                        spwTrackId = "",
+                        normalizedPath = "",
+                        albumKey = null,
+                        title = "",
+                        artist = "",
+                        album = "",
+                        excludedAtEpochMs = now,
+                    )
+            } else {
+                null
+            }
             val ok = database.deleteTrackMapping(conn, fingerprintKey)
+            if (exclusionRow != null) {
+                database.upsertExcludedTrack(conn, exclusionRow)
+                database.clearPendingCandidateByFingerprint(conn, fingerprintKey, now)
+            }
             if (ok) orphans += database.pruneUnreferencedAssets(conn)
-            ok
+            ok || exclusionRow != null
         }
         if (deleted) {
             cleanupOrphanFiles(orphans)
@@ -376,12 +549,32 @@ class CoverMappingRepository(
     }
 
     /**
-     * 删除专辑默认封面映射。
+     * 删除专辑默认封面映射，并将该专辑下已知曲目持久化标记为用户主动排除。
      */
-    fun removeAlbumMapping(albumKey: String): Boolean {
+    fun removeAlbumMapping(
+        albumKey: String,
+        recordExclusion: Boolean = true,
+        relatedTracks: List<LocalTrack> = emptyList(),
+    ): Boolean {
+        val now = System.currentTimeMillis()
         val orphans = mutableListOf<CoverAsset>()
         val deleted = database.inTransaction { conn ->
             val ok = database.deleteAlbumMapping(conn, albumKey)
+            if (recordExclusion) {
+                val rowsByFp = LinkedHashMap<String, CoverDatabase.ExcludedTrackRow>()
+                for (row in database.findExcludedCandidatesByAlbumKey(conn, albumKey, now)) {
+                    rowsByFp[row.fingerprintKey] = row
+                }
+                for (track in relatedTracks) {
+                    if (track.identity.albumKey == albumKey) {
+                        rowsByFp[track.identity.fingerprintKey] = track.toExcludedRow(now)
+                    }
+                }
+                for (row in rowsByFp.values) {
+                    database.upsertExcludedTrack(conn, row)
+                }
+                database.clearPendingCandidatesByAlbumKey(conn, albumKey, now)
+            }
             if (ok) orphans += database.pruneUnreferencedAssets(conn)
             ok
         }
@@ -393,30 +586,90 @@ class CoverMappingRepository(
     }
 
     /**
-     * 批量删除选定的单曲覆盖与专辑映射。
+     * 批量删除选定的单曲覆盖与专辑映射，并可选持久化记录用户排除状态。
      */
     fun batchRemoveMappings(
         trackFingerprintKeys: Collection<String>,
         albumKeys: Collection<String>,
+        recordExclusion: Boolean = true,
+        libraryTracks: List<LocalTrack> = emptyList(),
     ): Int {
         if (trackFingerprintKeys.isEmpty() && albumKeys.isEmpty()) return 0
+        val now = System.currentTimeMillis()
         val orphans = mutableListOf<CoverAsset>()
+        val trackByFp = libraryTracks.associateBy { it.identity.fingerprintKey }
+        val tracksByAlbum = libraryTracks.groupBy { it.identity.albumKey }
         var count = 0
         database.inTransaction { conn ->
             for (fp in trackFingerprintKeys) {
+                val exclusionRow = if (recordExclusion) {
+                    database.findExcludedCandidatesByFingerprint(conn, fp, now)
+                        ?: trackByFp[fp]?.toExcludedRow(now)
+                        ?: CoverDatabase.ExcludedTrackRow(
+                            fingerprintKey = fp,
+                            spwTrackId = "",
+                            normalizedPath = "",
+                            albumKey = null,
+                            title = "",
+                            artist = "",
+                            album = "",
+                            excludedAtEpochMs = now,
+                        )
+                } else {
+                    null
+                }
                 if (database.deleteTrackMapping(conn, fp)) count++
+                if (exclusionRow != null) {
+                    database.upsertExcludedTrack(conn, exclusionRow)
+                    database.clearPendingCandidateByFingerprint(conn, fp, now)
+                }
             }
             for (ak in albumKeys) {
                 if (database.deleteAlbumMapping(conn, ak)) count++
+                if (recordExclusion) {
+                    val rowsByFp = LinkedHashMap<String, CoverDatabase.ExcludedTrackRow>()
+                    for (row in database.findExcludedCandidatesByAlbumKey(conn, ak, now)) {
+                        rowsByFp[row.fingerprintKey] = row
+                    }
+                    tracksByAlbum[ak].orEmpty().forEach { t ->
+                        rowsByFp[t.identity.fingerprintKey] = t.toExcludedRow(now)
+                    }
+                    rowsByFp.values.forEach { database.upsertExcludedTrack(conn, it) }
+                    database.clearPendingCandidatesByAlbumKey(conn, ak, now)
+                }
             }
             if (count > 0) orphans += database.pruneUnreferencedAssets(conn)
         }
-        if (count > 0) {
+        if (count > 0 || recordExclusion) {
             cleanupOrphanFiles(orphans)
             reloadIndexFromDatabase()
         }
         return count
     }
+
+    /**
+     * 显式解除单首曲目的用户排除状态（仅在用户主动重新匹配成功应用时调用）。
+     */
+    fun clearTrackExclusion(fingerprintKey: String) {
+        val removed = database.inTransaction { conn ->
+            database.deleteExcludedTrack(conn, fingerprintKey)
+        }
+        if (removed) {
+            reloadIndexFromDatabase()
+        }
+    }
+
+    private fun LocalTrack.toExcludedRow(nowMs: Long): CoverDatabase.ExcludedTrackRow =
+        CoverDatabase.ExcludedTrackRow(
+            fingerprintKey = identity.fingerprintKey,
+            spwTrackId = identity.spwTrackId,
+            normalizedPath = identity.normalizedPath,
+            albumKey = identity.albumKey,
+            title = title,
+            artist = artist,
+            album = album,
+            excludedAtEpochMs = nowMs,
+        )
 
     fun findExistingAssetBySha256(sha256: String): CoverAsset? =
         database.findAssetBySha256(sha256)
@@ -438,6 +691,7 @@ class CoverMappingRepository(
         val albums = database.loadAllAlbumMappings()
         val tracks = database.loadAllTrackMappings()
         val statuses = database.loadAllTrackStatuses()
+        val excluded = database.loadAllExcludedTracks()
         val assets = database.loadAllAssets()
         val history = database.loadRecentHistory(60)
 
@@ -475,6 +729,32 @@ class CoverMappingRepository(
             )
         }
 
+        // 预校验全部映射的物理封面与 256px 缩略图元信息，消除列表滚动时的主线程磁盘 I/O
+        val nextVerifiedFiles = HashMap<String, CachedMappingFiles>(activeAlbums.size + activeTracks.size)
+        fun preverify(mapping: ActiveCoverMapping) {
+            val cover = mapping.absoluteCoverPath.takeIf { Files.isRegularFile(it) }?.let { p ->
+                SpwCoverDisplayAdapter.ResolvedCoverFile(
+                    path = p,
+                    normalizedPath = p.toAbsolutePath().normalize().toString(),
+                    lastModifiedMillis = runCatching { Files.getLastModifiedTime(p).toMillis() }.getOrDefault(0L),
+                )
+            }
+            val thumb = mapping.absoluteThumbnailPath?.takeIf { Files.isRegularFile(it) }?.let { p ->
+                SpwCoverDisplayAdapter.ResolvedCoverFile(
+                    path = p,
+                    normalizedPath = p.toAbsolutePath().normalize().toString(),
+                    lastModifiedMillis = runCatching { Files.getLastModifiedTime(p).toMillis() }.getOrDefault(0L),
+                )
+            }
+            nextVerifiedFiles["${mapping.scope}:${mapping.targetKey}"] = CachedMappingFiles(cover, thumb)
+        }
+        activeAlbums.forEach(::preverify)
+        activeTracks.forEach(::preverify)
+
+        verifiedFilesByMappingKey.clear()
+        verifiedFilesByMappingKey.putAll(nextVerifiedFiles)
+        resolvedListPathCache.clear()
+
         albumDefaultByKey.clear()
         activeAlbums.forEach { albumDefaultByKey[it.targetKey] = it }
 
@@ -487,6 +767,21 @@ class CoverMappingRepository(
             mapping.normalizedPath?.takeIf(String::isNotBlank)?.let { path ->
                 for (key in pathVariants(path)) {
                     trackOverrideByPath[key] = mapping
+                }
+            }
+        }
+
+        excludedByFingerprint.clear()
+        excludedBySpwId.clear()
+        excludedByPath.clear()
+        excluded.forEach { row ->
+            excludedByFingerprint[row.fingerprintKey] = row
+            if (row.spwTrackId.isNotBlank()) {
+                excludedBySpwId[row.spwTrackId] = row
+            }
+            if (row.normalizedPath.isNotBlank()) {
+                for (key in pathVariants(row.normalizedPath)) {
+                    excludedByPath[key] = row
                 }
             }
         }
@@ -508,6 +803,7 @@ class CoverMappingRepository(
             albumMappings = activeAlbums,
             trackMappings = activeTracks,
             trackStatuses = statuses.associateBy { it.fingerprintKey },
+            excludedTracks = excluded.associateBy { it.fingerprintKey },
             recentHistory = history,
             uniqueAssetCount = assets.size,
         )
@@ -521,5 +817,9 @@ class CoverMappingRepository(
                 fileStore.deletePhysicalAssetIfUnreferenced(orphan.relativePath, orphan.thumbnailRelativePath)
             }
         }
+    }
+
+    companion object {
+        private const val MAX_LIST_RESOLVE_CACHE = 4096
     }
 }

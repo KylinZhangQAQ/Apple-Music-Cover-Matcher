@@ -23,6 +23,7 @@ import com.applemusic.covermatcher.ui.theme.ThemePreference
 import com.xuncorp.spw.workshop.api.PluginContext
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.WorkshopApi
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -36,6 +37,7 @@ import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.Frame
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicLong
 
 enum class WorkspacePage(val title: String) {
     HOME("首页"),
@@ -54,6 +56,8 @@ data class ManualPageUiState(
     val applying: Boolean = false,
     val candidates: List<ScoredCandidate> = emptyList(),
     val statusText: String = "",
+    /** 每次切换目标歌曲、切换搜索来源/地区或发起新搜索时递增，驱动结果列表回到顶部。 */
+    val resultsResetToken: Long = 0L,
 )
 
 data class PreviewSessionState(
@@ -140,6 +144,7 @@ class CoverMatcherViewModel(
 
     private var manualSearchJob: Job? = null
     private var previewLoadJob: Job? = null
+    private val manualSearchGeneration = AtomicLong(0L)
 
     init {
         refreshCacheStats()
@@ -200,10 +205,12 @@ class CoverMatcherViewModel(
         mutablePage.value = WorkspacePage.AUTO_MATCH
         val cached = libraryAdapter.libraryTracks.value
         if (cached.isNotEmpty()) {
-            autoMatchService.start(cached, skipExistingCovers = skipExisting)
+            // 用户主动点击「开始匹配未覆盖歌曲」/「全库自动匹配封面」/「全库强制重新扫描」，
+            // 允许重新检查此前被用户删除/排除的歌曲。
+            autoMatchService.start(cached, skipExistingCovers = skipExisting, includeUserExcluded = true)
         } else {
             refreshLibrary { freshTracks ->
-                autoMatchService.start(freshTracks, skipExistingCovers = skipExisting)
+                autoMatchService.start(freshTracks, skipExistingCovers = skipExisting, includeUserExcluded = true)
             }
         }
     }
@@ -222,13 +229,15 @@ class CoverMatcherViewModel(
             return
         }
         mutablePage.value = WorkspacePage.AUTO_MATCH
-        autoMatchService.start(selectedTracks, skipExistingCovers = false)
+        autoMatchService.start(selectedTracks, skipExistingCovers = false, includeUserExcluded = true)
     }
 
     /**
      * 针对特定曲目打开单曲匹配页。
      */
     fun openManualMatchForTrack(track: LocalTrack, autoTriggerSearch: Boolean = true) {
+        manualSearchJob?.cancel()
+        val nextToken = manualSearchGeneration.incrementAndGet()
         mutablePage.value = WorkspacePage.MANUAL_MATCH
         val defaultKeywords = manualSearchService.defaultQueryFor(track)
         val sf = settingsStore.state.value.preferredStorefront
@@ -237,6 +246,7 @@ class CoverMatcherViewModel(
             searchKeywords = defaultKeywords,
             storefront = sf,
             statusText = "已选定歌曲：${track.title}",
+            resultsResetToken = nextToken,
         )
         loadOriginalEmbeddedBytesAsync(track) { bytes ->
             if (mutableManual.value.selectedTrack?.identity?.fingerprintKey == track.identity.fingerprintKey) {
@@ -266,7 +276,15 @@ class CoverMatcherViewModel(
     }
 
     fun updateManualStorefront(storefront: AppleStorefront) {
-        mutableManual.value = mutableManual.value.copy(storefront = storefront)
+        val current = mutableManual.value
+        if (current.storefront == storefront) return
+        manualSearchJob?.cancel()
+        val nextToken = manualSearchGeneration.incrementAndGet()
+        mutableManual.value = current.copy(
+            storefront = storefront,
+            searching = false,
+            resultsResetToken = nextToken,
+        )
     }
 
     fun triggerManualSearch() {
@@ -277,26 +295,36 @@ class CoverMatcherViewModel(
             return
         }
         manualSearchJob?.cancel()
-        mutableManual.value = snapshot.copy(searching = true, statusText = "正在查询 Apple Music (${snapshot.storefront.code})...")
+        val requestGen = manualSearchGeneration.incrementAndGet()
+        mutableManual.value = snapshot.copy(
+            searching = true,
+            statusText = "正在查询 Apple Music (${snapshot.storefront.code})...",
+            resultsResetToken = requestGen,
+        )
         manualSearchJob = uiScope.launch {
-            runCatching {
-                manualSearchService.searchCandidates(
+            try {
+                val list = manualSearchService.searchCandidates(
                     targetTrack = snapshot.selectedTrack,
                     keywords = keywords,
                     storefront = snapshot.storefront,
                     limit = 24,
                 )
-            }.onSuccess { list ->
+                // 仅当本次搜索仍为最新有效请求时才更新候选结果，杜绝快速切换歌曲/来源时旧结果回写
+                if (manualSearchGeneration.get() != requestGen) return@launch
                 mutableManual.value = mutableManual.value.copy(
                     searching = false,
                     candidates = list,
+                    resultsResetToken = requestGen,
                     statusText = if (list.isEmpty()) {
                         "未找到相关封面，请尝试精简关键词或切换曲库地区（如 US / JP / HK）"
                     } else {
                         "共找到 ${list.size} 个候选专辑封面"
                     },
                 )
-            }.onFailure { err ->
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (err: Throwable) {
+                if (manualSearchGeneration.get() != requestGen) return@launch
                 mutableManual.value = mutableManual.value.copy(
                     searching = false,
                     statusText = "搜索异常：${err.message ?: "请检查网络连接"}",
@@ -472,16 +500,22 @@ class CoverMatcherViewModel(
 
     fun removeSingleMapping(mapping: ActiveCoverMapping) {
         uiScope.launch {
+            val allTracks = libraryAdapter.libraryTracks.value
             val ok = when (mapping.scope) {
-                CoverScope.TRACK_OVERRIDE -> coverApplyService.restoreTrackToAlbumDefault(mapping.targetKey)
-                CoverScope.ALBUM_DEFAULT -> coverApplyService.removeAlbumDefaultCover(mapping.targetKey)
+                CoverScope.TRACK_OVERRIDE -> {
+                    val matchedTrack = allTracks.firstOrNull { it.identity.fingerprintKey == mapping.targetKey }
+                    coverApplyService.deleteTrackCoverMapping(mapping.targetKey, fallbackTrack = matchedTrack)
+                }
+                CoverScope.ALBUM_DEFAULT -> {
+                    coverApplyService.removeAlbumDefaultCover(mapping.targetKey, relatedTracks = allTracks)
+                }
             }
             if (ok) {
                 refreshCacheStats()
                 val hint = if (mapping.scope == CoverScope.TRACK_OVERRIDE) {
-                    "已移除单曲独立覆盖，自动恢复为专辑默认封面/原始封面"
+                    "已删除单曲封面关联并恢复原始封面（重启后不会自动恢复）"
                 } else {
-                    "已删除专辑独立封面，恢复显示 SPW 原始封面"
+                    "已删除专辑独立封面并恢复 SPW 原始封面（重启后不会自动恢复）"
                 }
                 notifyBanner(hint)
             }
@@ -490,9 +524,12 @@ class CoverMatcherViewModel(
 
     fun executeBatchDeleteMappings(selected: List<ActiveCoverMapping>) {
         uiScope.launch {
-            val count = batchMatchService.batchDeleteMappings(selected)
+            val count = batchMatchService.batchDeleteMappings(
+                selectedMappings = selected,
+                libraryTracks = libraryAdapter.libraryTracks.value,
+            )
             refreshCacheStats()
-            notifyBanner("已批量移除 $count 项独立封面映射，原始音频文件保持不变")
+            notifyBanner("已批量移除 $count 项独立封面映射并记住删除状态，原始音频文件保持不变")
         }
     }
 

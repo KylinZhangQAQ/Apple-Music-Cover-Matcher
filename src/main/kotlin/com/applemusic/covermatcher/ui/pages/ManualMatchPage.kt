@@ -29,6 +29,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollbarAdapter
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -256,8 +257,12 @@ fun ManualMatchPage(viewModel: CoverMatcherViewModel) {
                 }
             }
 
-            // 候选结果列表
+            // 候选结果列表（仅重置本列表滚动位置，不影响插件内其他列表）
             val listState = rememberLazyListState()
+            val selectedTrackKey = selectedTrack?.identity?.fingerprintKey
+            LaunchedEffect(selectedTrackKey, manual.storefront, manual.resultsResetToken, manual.searching) {
+                listState.scrollToItem(0, 0)
+            }
             Box(
                 modifier = Modifier
                     .weight(1f)

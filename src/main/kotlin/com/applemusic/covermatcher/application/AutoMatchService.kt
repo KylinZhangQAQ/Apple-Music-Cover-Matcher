@@ -102,12 +102,20 @@ class AutoMatchService(
 
     /**
      * 启动扫描与自动匹配任务（支持全库或指定歌曲范围）。
+     *
+     * @param includeUserExcluded 是否允许重新搜索用户曾主动删除/排除的歌曲；
+     * 仅在用户主动点击「开始匹配未覆盖歌曲」/「全库强制重新扫描」/「自动匹配已勾选」/「批量重新匹配」时为 true。
      */
     @Synchronized
-    fun start(tracks: List<LocalTrack>, skipExistingCovers: Boolean = true) {
+    fun start(
+        tracks: List<LocalTrack>,
+        skipExistingCovers: Boolean = true,
+        includeUserExcluded: Boolean = false,
+    ) {
         activeJob?.cancel()
         paused = false
         lastTaskTracks = tracks
+        val taskStartedAtMs = System.currentTimeMillis()
         repository.syncLibraryTracks(tracks)
 
         if (tracks.isEmpty()) {
@@ -116,7 +124,12 @@ class AutoMatchService(
         }
 
         activeJob = scope.launch {
-            runMatchingPipeline(tracks, skipExistingCovers)
+            runMatchingPipeline(
+                tracks = tracks,
+                skipExistingCovers = skipExistingCovers,
+                includeUserExcluded = includeUserExcluded,
+                taskStartedAtMs = taskStartedAtMs,
+            )
         }
     }
 
@@ -244,7 +257,7 @@ class AutoMatchService(
                 path = row.normalizedPath,
                 durationMs = row.durationMs,
             )
-            if (repository.hasAnyEffectiveCover(track)) continue
+            if (repository.hasAnyEffectiveCover(track) || repository.isTrackExcluded(track)) continue
             val pending = row.pendingCandidate
             val itemState = if (pending != null) ItemApplyState.PENDING_CONFIRM else ItemApplyState.UNMATCHED
             recoveredRows += MatchRowItem(
@@ -312,9 +325,11 @@ class AutoMatchService(
 
     /**
      * 播放时对单首未匹配歌曲执行静默后台匹配（当用户在设置开启 autoMatchOnTrackPlay 时调用）。
+     * 严格尊重用户主动删除/排除状态：已排除的曲目绝不会在播放或重启时自动恢复覆盖。
      */
     suspend fun matchSingleTrackSilentlyIfMissing(track: LocalTrack): Boolean {
-        if (repository.hasAnyEffectiveCover(track)) return false
+        if (repository.hasAnyEffectiveCover(track) || repository.isTrackExcluded(track)) return false
+        val startedAtMs = System.currentTimeMillis()
         val settings = settingsProvider()
         val engine = MatchingEngine(
             highConfidenceThreshold = settings.highConfidenceThreshold,
@@ -333,6 +348,11 @@ class AutoMatchService(
             if (extra.isNotEmpty()) {
                 decision = engine.rankAndDecide(track, rawCandidates + extra, albumTracks = listOf(track))
             }
+        }
+        // 竞态防护：若网络查询期间用户删除了该歌曲封面或将其排除，放弃写入
+        if (repository.isTrackExcluded(track)) {
+            logger?.debug("AutoMatchService", "静默匹配结束但曲目已被用户排除，跳过写入: ${track.title} (startedAt=$startedAtMs)")
+            return false
         }
         val winner = decision.bestCandidate
         if (decision.confidence == MatchConfidence.HIGH && winner != null) {
@@ -357,7 +377,12 @@ class AutoMatchService(
         }
     }
 
-    private suspend fun runMatchingPipeline(tracks: List<LocalTrack>, skipExistingCovers: Boolean) {
+    private suspend fun runMatchingPipeline(
+        tracks: List<LocalTrack>,
+        skipExistingCovers: Boolean,
+        includeUserExcluded: Boolean,
+        taskStartedAtMs: Long,
+    ) {
         val settings = settingsProvider()
         searchProvider.preferredStorefront = settings.preferredStorefront
         searchProvider.optionalDeveloperToken = settings.optionalDeveloperToken
@@ -382,6 +407,14 @@ class AutoMatchService(
                     confidence = MatchConfidence.HIGH,
                     bestCandidate = null,
                     state = ItemApplyState.ALREADY_MAPPED,
+                )
+                processed++
+            } else if (!includeUserExcluded && repository.isTrackExcluded(track)) {
+                accumulatedItems += MatchRowItem(
+                    track = track,
+                    confidence = MatchConfidence.UNMATCHED,
+                    bestCandidate = null,
+                    state = ItemApplyState.UNMATCHED,
                 )
                 processed++
             } else {
@@ -418,7 +451,11 @@ class AutoMatchService(
                         semaphore.withPermit {
                             awaitWhilePaused()
                             coroutineContext.ensureActive()
-                            processAlbumOrTrackGroup(groupTracks)
+                            processAlbumOrTrackGroup(
+                                groupTracks = groupTracks,
+                                includeUserExcluded = includeUserExcluded,
+                                taskStartedAtMs = taskStartedAtMs,
+                            )
                         }
                     }
                 }
@@ -463,6 +500,8 @@ class AutoMatchService(
 
     private suspend fun processAlbumOrTrackGroup(
         groupTracks: List<LocalTrack>,
+        includeUserExcluded: Boolean,
+        taskStartedAtMs: Long,
     ): Pair<List<MatchRowItem>, String?> {
         val representative = groupTracks.first()
         val settings = settingsProvider()
@@ -505,54 +544,86 @@ class AutoMatchService(
                 for (singleTrack in groupTracks) {
                     awaitWhilePaused()
                     coroutineContext.ensureActive()
-                    val (singleRows, singleErr) = processAlbumOrTrackGroup(listOf(singleTrack))
+                    val (singleRows, singleErr) = processAlbumOrTrackGroup(
+                        groupTracks = listOf(singleTrack),
+                        includeUserExcluded = includeUserExcluded,
+                        taskStartedAtMs = taskStartedAtMs,
+                    )
                     perTrackRows += singleRows
                     if (singleErr != null) perTrackErrors += singleErr
                 }
                 return perTrackRows to perTrackErrors.firstOrNull()
             }
 
+            // 竞态防护：过滤在本次搜索进行期间被用户主动删除/排除的曲目，防止旧搜索结果写回覆盖
+            val eligibleTracks = groupTracks.filter { track ->
+                val excludedAt = repository.excludedAtForTrack(track)
+                if (excludedAt == null) {
+                    true
+                } else {
+                    includeUserExcluded && excludedAt < taskStartedAtMs
+                }
+            }
+            val blockedByExclusion = groupTracks.filterNot { it in eligibleTracks }
+
             when {
                 groupDecision.confidence == MatchConfidence.HIGH && winner != null -> {
-                    if (settings.autoApplyHighConfidence) {
-                        val targetScope = if (groupTracks.size > 1 && representative.identity.albumKey != null && !winner.score.hasAlbumConflict) {
-                            CoverScope.ALBUM_DEFAULT
-                        } else if (representative.identity.albumKey != null && !winner.score.hasAlbumConflict) {
+                    if (settings.autoApplyHighConfidence && eligibleTracks.isNotEmpty()) {
+                        val targetScope = if (
+                            blockedByExclusion.isEmpty() &&
+                            representative.identity.albumKey != null &&
+                            !winner.score.hasAlbumConflict
+                        ) {
                             CoverScope.ALBUM_DEFAULT
                         } else {
                             CoverScope.TRACK_OVERRIDE
                         }
                         applyService.applyCandidate(
-                            targetTracks = groupTracks,
+                            targetTracks = eligibleTracks,
                             candidate = winner.candidate,
                             scope = targetScope,
                             matchScore = winner.score.totalScore,
                             isManual = false,
                             quality = settings.preferredQuality,
                         )
+                        val eligibleKeys = eligibleTracks.mapTo(HashSet()) { rowKey(it) }
+                        val rows = groupTracks.map { t ->
+                            val applied = rowKey(t) in eligibleKeys
+                            MatchRowItem(
+                                track = t,
+                                confidence = if (applied) MatchConfidence.HIGH else MatchConfidence.UNMATCHED,
+                                bestCandidate = if (applied) winner else null,
+                                allCandidates = if (applied) groupDecision.candidates else emptyList(),
+                                state = if (applied) ItemApplyState.AUTO_APPLIED else ItemApplyState.UNMATCHED,
+                                selectedForBatch = false,
+                            )
+                        }
+                        rows to null
+                    } else if (eligibleTracks.isEmpty()) {
                         val rows = groupTracks.map { t ->
                             MatchRowItem(
                                 track = t,
-                                confidence = MatchConfidence.HIGH,
-                                bestCandidate = winner,
-                                allCandidates = groupDecision.candidates,
-                                state = ItemApplyState.AUTO_APPLIED,
+                                confidence = MatchConfidence.UNMATCHED,
+                                bestCandidate = null,
+                                state = ItemApplyState.UNMATCHED,
                                 selectedForBatch = false,
                             )
                         }
                         rows to null
                     } else {
-                        groupTracks.forEach { t ->
+                        eligibleTracks.forEach { t ->
                             repository.recordTrackMatchOutcome(t, MatchConfidence.MEDIUM, winner.score.totalScore, winner)
                         }
+                        val eligibleKeys = eligibleTracks.mapTo(HashSet()) { rowKey(it) }
                         val rows = groupTracks.map { t ->
+                            val ready = rowKey(t) in eligibleKeys
                             MatchRowItem(
                                 track = t,
-                                confidence = MatchConfidence.HIGH,
-                                bestCandidate = winner,
-                                allCandidates = groupDecision.candidates,
-                                state = ItemApplyState.HIGH_READY,
-                                selectedForBatch = true,
+                                confidence = if (ready) MatchConfidence.HIGH else MatchConfidence.UNMATCHED,
+                                bestCandidate = if (ready) winner else null,
+                                allCandidates = if (ready) groupDecision.candidates else emptyList(),
+                                state = if (ready) ItemApplyState.HIGH_READY else ItemApplyState.UNMATCHED,
+                                selectedForBatch = ready,
                             )
                         }
                         rows to null
@@ -560,43 +631,58 @@ class AutoMatchService(
                 }
 
                 groupDecision.confidence == MatchConfidence.MEDIUM && winner != null -> {
-                    if (settings.autoApplyHighConfidence) {
-                        val targetScope = if (representative.identity.albumKey != null) {
+                    if (settings.autoApplyHighConfidence && eligibleTracks.isNotEmpty()) {
+                        val targetScope = if (blockedByExclusion.isEmpty() && representative.identity.albumKey != null) {
                             CoverScope.ALBUM_DEFAULT
                         } else {
                             CoverScope.TRACK_OVERRIDE
                         }
                         applyService.applyCandidate(
-                            targetTracks = groupTracks,
+                            targetTracks = eligibleTracks,
                             candidate = winner.candidate,
                             scope = targetScope,
                             matchScore = winner.score.totalScore,
                             isManual = false,
                             quality = settings.preferredQuality,
                         )
+                        val eligibleKeys = eligibleTracks.mapTo(HashSet()) { rowKey(it) }
+                        val rows = groupTracks.map { t ->
+                            val applied = rowKey(t) in eligibleKeys
+                            MatchRowItem(
+                                track = t,
+                                confidence = if (applied) MatchConfidence.MEDIUM else MatchConfidence.UNMATCHED,
+                                bestCandidate = if (applied) winner else null,
+                                allCandidates = if (applied) groupDecision.candidates else emptyList(),
+                                state = if (applied) ItemApplyState.AUTO_APPLIED else ItemApplyState.UNMATCHED,
+                                selectedForBatch = false,
+                            )
+                        }
+                        rows to null
+                    } else if (eligibleTracks.isEmpty()) {
                         val rows = groupTracks.map { t ->
                             MatchRowItem(
                                 track = t,
-                                confidence = MatchConfidence.MEDIUM,
-                                bestCandidate = winner,
-                                allCandidates = groupDecision.candidates,
-                                state = ItemApplyState.AUTO_APPLIED,
+                                confidence = MatchConfidence.UNMATCHED,
+                                bestCandidate = null,
+                                state = ItemApplyState.UNMATCHED,
                                 selectedForBatch = false,
                             )
                         }
                         rows to null
                     } else {
-                        groupTracks.forEach { t ->
+                        eligibleTracks.forEach { t ->
                             repository.recordTrackMatchOutcome(t, MatchConfidence.MEDIUM, winner.score.totalScore, winner)
                         }
+                        val eligibleKeys = eligibleTracks.mapTo(HashSet()) { rowKey(it) }
                         val rows = groupTracks.map { t ->
+                            val pending = rowKey(t) in eligibleKeys
                             MatchRowItem(
                                 track = t,
-                                confidence = MatchConfidence.MEDIUM,
-                                bestCandidate = winner,
-                                allCandidates = groupDecision.candidates,
-                                state = ItemApplyState.PENDING_CONFIRM,
-                                selectedForBatch = true,
+                                confidence = if (pending) MatchConfidence.MEDIUM else MatchConfidence.UNMATCHED,
+                                bestCandidate = if (pending) winner else null,
+                                allCandidates = if (pending) groupDecision.candidates else emptyList(),
+                                state = if (pending) ItemApplyState.PENDING_CONFIRM else ItemApplyState.UNMATCHED,
+                                selectedForBatch = pending,
                             )
                         }
                         rows to null

@@ -28,7 +28,10 @@ import com.xuncorp.spw.workshop.api.hook.HookHandle
 import com.xuncorp.spw.workshop.api.hook.MethodHook
 import com.xuncorp.spw.workshop.api.hook.MethodHookParam
 import com.xuncorp.spw.workshop.api.hook.UiHookCall
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
@@ -70,11 +73,25 @@ class SpwCoverDisplayAdapter(
         },
     )
 
+    data class ResolvedCoverFile(
+        val path: Path,
+        val normalizedPath: String,
+        val lastModifiedMillis: Long,
+    )
+
     fun interface CoverPathResolver {
         /**
          * 查询指定曲目的生效独立封面路径（优先级：单曲独立封面 > 专辑默认封面 > null 回退宿主原始封面）。
          */
         fun resolve(trackId: String?, songPath: String?): Path?
+    }
+
+    /**
+     * 可选高速列表缩略图解析接口：由 CoverMappingRepository 实现，
+     * 在 Compose UI 主线程提供零磁盘 I/O 的 O(1) 内存查询与 256x256 缩略图优先解析。
+     */
+    interface FastThumbnailResolver {
+        fun resolveListThumbnail(songPath: String?, preferThumbnail: Boolean): ResolvedCoverFile?
     }
 
     private data class BitmapCacheKey(
@@ -132,10 +149,20 @@ class SpwCoverDisplayAdapter(
             size > MAX_BITMAP_CACHE
     }
 
-    private val listThumbnailCache = object : LinkedHashMap<BitmapCacheKey, ImageBitmap>(64, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BitmapCacheKey, ImageBitmap>?): Boolean =
-            size > MAX_LIST_THUMBNAIL_CACHE
+    // 列表缩略图快速无锁读缓存 + 有界 LRU 淘汰 + 单飞去重 + 并发限流（解决快速拖动歌单卡顿）
+    private val listThumbnailFastRead = ConcurrentHashMap<BitmapCacheKey, ImageBitmap>(256)
+    private val listThumbnailCache = object : LinkedHashMap<BitmapCacheKey, ImageBitmap>(128, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<BitmapCacheKey, ImageBitmap>?): Boolean {
+            if (size > MAX_LIST_THUMBNAIL_CACHE) {
+                eldest?.key?.let { listThumbnailFastRead.remove(it) }
+                return true
+            }
+            return false
+        }
     }
+    private val inFlightListDecodes = ConcurrentHashMap<BitmapCacheKey, CompletableDeferred<ImageBitmap?>>()
+    private val listDecodeSemaphore = Semaphore(MAX_CONCURRENT_LIST_DECODES)
+    internal val listDecodeExecutionCount = AtomicInteger(0)
 
     fun updateResolver(next: CoverPathResolver) {
         resolver = next
@@ -178,7 +205,7 @@ class SpwCoverDisplayAdapter(
     fun onTrackChanged(mediaItem: MediaItem?): Long {
         val nextEpoch = playbackEpoch.incrementAndGet()
         currentTrack = mediaItem
-        liveCoverRevision++
+        // 注意：切歌不会改变曲库封面映射，不递增 liveCoverRevision，避免触发歌曲列表全部可见项无意义重组
         if (amllCompatBridge.isEnabled() && mediaItem != null) {
             amllCompatBridge.onCoverStateChanged(
                 trackId = mediaItem.id,
@@ -553,7 +580,9 @@ class SpwCoverDisplayAdapter(
         }
         synchronized(listThumbnailCache) {
             listThumbnailCache.clear()
+            listThumbnailFastRead.clear()
         }
+        inFlightListDecodes.clear()
         liveCoverRevision++
         requestHostCoverRefresh()
         amllCompatBridge.onCoverStateChanged(
@@ -685,36 +714,29 @@ class SpwCoverDisplayAdapter(
         val songPath = remember(audioCover) {
             extractAudioCoverPath(audioCover, audioCoverGetVriMethod)
         }
-        val coverFile = remember(songPath, revision) {
-            if (!installed.get() || !overrideEnabled.get() || songPath.isNullOrBlank()) {
-                null
-            } else {
-                runCatching { resolver.resolve(trackId = null, songPath = songPath) }
-                    .getOrNull()
-                    ?.takeIf { Files.isRegularFile(it) }
-            }
+        val resolvedFile = remember(songPath, revision) {
+            resolveListCoverFile(songPath = songPath, preferThumbnail = true)
         }
         val entryCounter = listEntryLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
         if (entryCounter.getAndIncrement() < 12) {
             logger.debug(
                 TAG,
                 "TrackItemCoverOverlay(${site.role}): args=${call.arguments.size} " +
-                    "path=$songPath resolved=${coverFile?.fileName}",
+                    "path=$songPath resolved=${resolvedFile?.path?.fileName}",
             )
         }
 
         // 未匹配或覆盖关闭时直接返回，保持底层宿主原始 AudioCoverImage 零干扰显示
-        if (coverFile == null) return
+        if (resolvedFile == null) return
 
         val readyBitmap = rememberListCoverBitmap(
-            coverFile = coverFile,
-            revision = revision,
+            resolvedFile = resolvedFile,
             decodeSizePx = site.decodeSizePx,
         ) ?: return
 
         val hitCounter = listHitLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
         if (hitCounter.getAndIncrement() < 25) {
-            logger.debug(TAG, "列表封面替换命中 (${site.role}): path=$songPath resolved=$coverFile")
+            logger.debug(TAG, "列表封面替换命中 (${site.role}): path=$songPath resolved=${resolvedFile.path}")
         }
         val modifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
         Image(
@@ -737,38 +759,31 @@ class SpwCoverDisplayAdapter(
         val songPath = remember(audioCover) {
             extractAudioCoverPath(audioCover, audioCoverGetVriMethod)
         }
-        val coverFile = remember(songPath, revision) {
-            if (!installed.get() || !overrideEnabled.get() || songPath.isNullOrBlank()) {
-                null
-            } else {
-                runCatching { resolver.resolve(trackId = null, songPath = songPath) }
-                    .getOrNull()
-                    ?.takeIf { Files.isRegularFile(it) }
-            }
+        val resolvedFile = remember(songPath, revision) {
+            resolveListCoverFile(songPath = songPath, preferThumbnail = false)
         }
         val entryCounter = listEntryLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
         if (entryCounter.getAndIncrement() < 12) {
             logger.debug(
                 TAG,
                 "RenderListOrAlbumCover(${site.role}): args=${call.arguments.size} " +
-                    "path=$songPath resolved=${coverFile?.fileName}",
+                    "path=$songPath resolved=${resolvedFile?.path?.fileName}",
             )
         }
 
-        if (coverFile == null) {
+        if (resolvedFile == null) {
             InvokeOriginalAudioCoverImage(call, audioCoverImageMethod)
             return
         }
 
         val readyBitmap = rememberListCoverBitmap(
-            coverFile = coverFile,
-            revision = revision,
+            resolvedFile = resolvedFile,
             decodeSizePx = site.decodeSizePx,
         )
         if (readyBitmap != null) {
             val hitCounter = listHitLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
             if (hitCounter.getAndIncrement() < 25) {
-                logger.debug(TAG, "专辑封面替换命中 (${site.role}): path=$songPath resolved=$coverFile")
+                logger.debug(TAG, "专辑封面替换命中 (${site.role}): path=$songPath resolved=${resolvedFile.path}")
             }
             val modifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
             val contentScale = (call.arguments.getOrNull(4) as? ContentScale) ?: ContentScale.Crop
@@ -783,33 +798,93 @@ class SpwCoverDisplayAdapter(
         }
     }
 
+    private fun resolveListCoverFile(songPath: String?, preferThumbnail: Boolean): ResolvedCoverFile? {
+        if (!installed.get() || !overrideEnabled.get() || songPath.isNullOrBlank()) return null
+        val currentResolver = resolver
+        if (currentResolver is FastThumbnailResolver) {
+            return runCatching {
+                currentResolver.resolveListThumbnail(songPath = songPath, preferThumbnail = preferThumbnail)
+            }.getOrNull()
+        }
+        val fallback = runCatching { currentResolver.resolve(trackId = null, songPath = songPath) }
+            .getOrNull()
+            ?.takeIf { Files.isRegularFile(it) }
+            ?: return null
+        return ResolvedCoverFile(
+            path = fallback,
+            normalizedPath = fallback.toAbsolutePath().normalize().toString(),
+            lastModifiedMillis = runCatching { Files.getLastModifiedTime(fallback).toMillis() }.getOrDefault(0L),
+        )
+    }
+
     @Composable
     private fun rememberListCoverBitmap(
-        coverFile: Path,
-        revision: Long,
+        resolvedFile: ResolvedCoverFile,
         decodeSizePx: Int,
     ): ImageBitmap? {
-        val normalized = remember(coverFile) { coverFile.toAbsolutePath().normalize().toString() }
-        val mtime = remember(coverFile, revision) {
-            runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L)
+        val target = decodeSizePx.coerceIn(MIN_DECODE_SIZE, MAX_DECODE_SIZE)
+        val cacheKey = remember(resolvedFile.normalizedPath, resolvedFile.lastModifiedMillis, target) {
+            BitmapCacheKey(resolvedFile.normalizedPath, resolvedFile.lastModifiedMillis, target, target)
         }
-        val cacheKey = remember(normalized, mtime, decodeSizePx) {
-            BitmapCacheKey(normalized, mtime, decodeSizePx, decodeSizePx)
-        }
-        val cached = synchronized(listThumbnailCache) { listThumbnailCache[cacheKey] }
+        // 无锁快速读：命中缓存时零阻塞直接返回，消除主线程锁争用与闪烁
+        val cached = listThumbnailFastRead[cacheKey]
         var bitmap by remember(cacheKey) { mutableStateOf(cached) }
 
         if (bitmap == null) {
             LaunchedEffect(cacheKey) {
-                val decoded = withContext(Dispatchers.IO) {
-                    decodeListThumbnail(coverFile, decodeSizePx, cacheKey)
-                }
+                val decoded = decodeListThumbnailDeduped(resolvedFile.path, target, cacheKey)
                 if (decoded != null) {
                     bitmap = decoded
                 }
             }
         }
         return bitmap
+    }
+
+    /**
+     * 列表缩略图单飞去重 + 有界并发解码：
+     * 同一专辑的多首歌曲同时进入视口时共享同一解码任务，避免重复解码与高并发 GC 抖动。
+     */
+    internal suspend fun decodeListThumbnailDeduped(
+        coverFile: Path,
+        targetSizePx: Int,
+    ): ImageBitmap? = decodeListThumbnailDeduped(coverFile, targetSizePx, null)
+
+    private suspend fun decodeListThumbnailDeduped(
+        coverFile: Path,
+        targetSizePx: Int,
+        cacheKey: BitmapCacheKey?,
+    ): ImageBitmap? {
+        val target = targetSizePx.coerceIn(MIN_DECODE_SIZE, MAX_DECODE_SIZE)
+        val key = cacheKey ?: BitmapCacheKey(
+            normalizedPath = coverFile.toAbsolutePath().normalize().toString(),
+            lastModifiedMillis = runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L),
+            targetWidth = target,
+            targetHeight = target,
+        )
+        listThumbnailFastRead[key]?.let { return it }
+
+        val created = CompletableDeferred<ImageBitmap?>()
+        val existing = inFlightListDecodes.putIfAbsent(key, created)
+        if (existing != null) {
+            return existing.await()
+        }
+
+        return try {
+            val decoded = listDecodeSemaphore.withPermit {
+                listThumbnailFastRead[key] ?: withContext(Dispatchers.IO) {
+                    decodeListThumbnail(coverFile, target, key)
+                }
+            }
+            created.complete(decoded)
+            decoded
+        } catch (error: Throwable) {
+            created.complete(null)
+            if (error is kotlinx.coroutines.CancellationException) throw error
+            null
+        } finally {
+            inFlightListDecodes.remove(key, created)
+        }
     }
 
     @Composable
@@ -861,12 +936,18 @@ class SpwCoverDisplayAdapter(
             targetWidth = target,
             targetHeight = target,
         )
+        listThumbnailFastRead[key]?.let { return it }
         synchronized(listThumbnailCache) {
-            listThumbnailCache[key]?.let { return it }
+            listThumbnailCache[key]?.let {
+                listThumbnailFastRead[key] = it
+                return it
+            }
         }
+        listDecodeExecutionCount.incrementAndGet()
         val decoded = decodeScaledImageBitmap(coverFile, target, target) ?: return null
         synchronized(listThumbnailCache) {
             listThumbnailCache[key] = decoded
+            listThumbnailFastRead[key] = decoded
         }
         return decoded
     }
@@ -985,7 +1066,9 @@ class SpwCoverDisplayAdapter(
         }
         synchronized(listThumbnailCache) {
             listThumbnailCache.clear()
+            listThumbnailFastRead.clear()
         }
+        inFlightListDecodes.clear()
         currentTrack = null
         bumpLiveCoverRevisionOnUiThread()
         invalidateHostCompositions()
@@ -1043,7 +1126,8 @@ class SpwCoverDisplayAdapter(
         private const val DEFAULT_TRACK_LIST_DECODE_SIZE = 160
         private const val DEFAULT_ALBUM_DECODE_SIZE = 384
         private const val MAX_BITMAP_CACHE = 24
-        private const val MAX_LIST_THUMBNAIL_CACHE = 128
+        private const val MAX_LIST_THUMBNAIL_CACHE = 256
+        private const val MAX_CONCURRENT_LIST_DECODES = 2
 
         internal const val DEFAULT_MASK_MODIFIER = 1 shl 3       // param index 3 -> 8
         internal const val DEFAULT_MASK_CONTENT_SCALE = 1 shl 4  // param index 4 -> 16

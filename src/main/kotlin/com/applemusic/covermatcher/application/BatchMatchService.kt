@@ -139,31 +139,40 @@ class BatchMatchService(
         val removed = repository.batchRemoveMappings(
             trackFingerprintKeys = trackFingerprints,
             albumKeys = emptyList(),
+            recordExclusion = false,
         )
         if (removed > 0) onMappingsMutated()
         return removed
     }
 
     /**
-     * 批量删除选定的专辑默认封面与单曲独立封面映射（恢复 SPW 原始封面）。
+     * 批量删除选定的专辑默认封面与单曲独立封面映射（恢复 SPW 原始封面并持久化排除状态）。
      */
-    fun batchDeleteMappings(selectedMappings: List<ActiveCoverMapping>): Int {
+    fun batchDeleteMappings(
+        selectedMappings: List<ActiveCoverMapping>,
+        libraryTracks: List<LocalTrack> = emptyList(),
+    ): Int {
         val trackKeys = selectedMappings
             .filter { it.scope == CoverScope.TRACK_OVERRIDE }
             .map { it.targetKey }
         val albumKeys = selectedMappings
             .filter { it.scope == CoverScope.ALBUM_DEFAULT }
             .map { it.targetKey }
-        val removed = repository.batchRemoveMappings(trackKeys, albumKeys)
+        val removed = repository.batchRemoveMappings(
+            trackFingerprintKeys = trackKeys,
+            albumKeys = albumKeys,
+            recordExclusion = true,
+            libraryTracks = libraryTracks,
+        )
         if (removed > 0) onMappingsMutated()
         return removed
     }
 
     /**
-     * 对选定的曲目列表重新触发自动匹配。
+     * 对选定的曲目列表重新触发自动匹配（用户主动触发，允许重新匹配已排除歌曲）。
      */
     fun batchRematchTracks(tracks: List<LocalTrack>) {
         if (tracks.isEmpty()) return
-        autoMatchService.start(tracks, skipExistingCovers = false)
+        autoMatchService.start(tracks, skipExistingCovers = false, includeUserExcluded = true)
     }
 }

@@ -85,6 +85,17 @@ class CoverDatabase(
         val createdAtEpochMs: Long,
     )
 
+    data class ExcludedTrackRow(
+        val fingerprintKey: String,
+        val spwTrackId: String,
+        val normalizedPath: String,
+        val albumKey: String?,
+        val title: String,
+        val artist: String,
+        val album: String,
+        val excludedAtEpochMs: Long,
+    )
+
     private val dbLock = Any()
     private val json = Json {
         ignoreUnknownKeys = true
@@ -251,6 +262,23 @@ class CoverDatabase(
                 );
                 """.trimIndent(),
             )
+            stmt.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_excluded_tracks (
+                    fingerprint_key TEXT PRIMARY KEY,
+                    spw_track_id TEXT NOT NULL,
+                    normalized_path TEXT NOT NULL,
+                    album_key TEXT,
+                    title TEXT NOT NULL,
+                    artist TEXT NOT NULL,
+                    album TEXT NOT NULL,
+                    excluded_at INTEGER NOT NULL
+                );
+                """.trimIndent(),
+            )
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_excluded_spw_id ON user_excluded_tracks(spw_track_id);")
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_excluded_path ON user_excluded_tracks(normalized_path);")
+            stmt.execute("CREATE INDEX IF NOT EXISTS idx_excluded_album ON user_excluded_tracks(album_key);")
         }
     }
 
@@ -486,6 +514,21 @@ class CoverDatabase(
             ps.setLong(10, nowMs)
             ps.executeUpdate()
         }
+        conn.prepareStatement(
+            """
+            UPDATE user_excluded_tracks
+            SET spw_track_id = ?, normalized_path = ?, album_key = COALESCE(?, album_key)
+            WHERE fingerprint_key = ? AND (spw_track_id != ? OR normalized_path != ?)
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, id.spwTrackId)
+            ps.setString(2, id.normalizedPath)
+            ps.setString(3, id.albumKey)
+            ps.setString(4, id.fingerprintKey)
+            ps.setString(5, id.spwTrackId)
+            ps.setString(6, id.normalizedPath)
+            ps.executeUpdate()
+        }
     }
 
     fun appendHistory(
@@ -534,6 +577,165 @@ class CoverDatabase(
             ps.setString(1, albumKey)
             ps.executeUpdate() > 0
         }
+
+    fun upsertExcludedTrack(conn: Connection, row: ExcludedTrackRow) {
+        conn.prepareStatement(
+            """
+            INSERT INTO user_excluded_tracks (
+                fingerprint_key, spw_track_id, normalized_path, album_key, title, artist, album, excluded_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(fingerprint_key) DO UPDATE SET
+                spw_track_id = CASE WHEN excluded.spw_track_id != '' THEN excluded.spw_track_id ELSE user_excluded_tracks.spw_track_id END,
+                normalized_path = CASE WHEN excluded.normalized_path != '' THEN excluded.normalized_path ELSE user_excluded_tracks.normalized_path END,
+                album_key = COALESCE(excluded.album_key, user_excluded_tracks.album_key),
+                title = CASE WHEN excluded.title != '' THEN excluded.title ELSE user_excluded_tracks.title END,
+                artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE user_excluded_tracks.artist END,
+                album = CASE WHEN excluded.album != '' THEN excluded.album ELSE user_excluded_tracks.album END,
+                excluded_at = excluded.excluded_at
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, row.fingerprintKey)
+            ps.setString(2, row.spwTrackId)
+            ps.setString(3, row.normalizedPath)
+            ps.setString(4, row.albumKey)
+            ps.setString(5, row.title)
+            ps.setString(6, row.artist)
+            ps.setString(7, row.album)
+            ps.setLong(8, row.excludedAtEpochMs)
+            ps.executeUpdate()
+        }
+    }
+
+    fun deleteExcludedTrack(conn: Connection, fingerprintKey: String): Boolean =
+        conn.prepareStatement("DELETE FROM user_excluded_tracks WHERE fingerprint_key = ?").use { ps ->
+            ps.setString(1, fingerprintKey)
+            ps.executeUpdate() > 0
+        }
+
+    fun clearPendingCandidateByFingerprint(conn: Connection, fingerprintKey: String, nowMs: Long = System.currentTimeMillis()) {
+        conn.prepareStatement(
+            """
+            UPDATE track_status
+            SET status = 'UNMATCHED', best_score = 0.0, pending_candidate_json = NULL, updated_at = ?
+            WHERE fingerprint_key = ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setLong(1, nowMs)
+            ps.setString(2, fingerprintKey)
+            ps.executeUpdate()
+        }
+    }
+
+    fun clearPendingCandidatesByAlbumKey(conn: Connection, albumKey: String, nowMs: Long = System.currentTimeMillis()) {
+        conn.prepareStatement(
+            """
+            UPDATE track_status
+            SET status = 'UNMATCHED', best_score = 0.0, pending_candidate_json = NULL, updated_at = ?
+            WHERE album_key = ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setLong(1, nowMs)
+            ps.setString(2, albumKey)
+            ps.executeUpdate()
+        }
+    }
+
+    fun findExcludedCandidatesByFingerprint(conn: Connection, fingerprintKey: String, nowMs: Long): ExcludedTrackRow? {
+        conn.prepareStatement(
+            """
+            SELECT fingerprint_key, spw_track_id, normalized_path, album_key, title, artist, album
+            FROM track_cover_mappings WHERE fingerprint_key = ? LIMIT 1
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, fingerprintKey)
+            ps.executeQuery().use { rs ->
+                if (rs.next()) {
+                    return ExcludedTrackRow(
+                        fingerprintKey = rs.getString("fingerprint_key"),
+                        spwTrackId = rs.getString("spw_track_id"),
+                        normalizedPath = rs.getString("normalized_path"),
+                        albumKey = rs.getString("album_key"),
+                        title = rs.getString("title"),
+                        artist = rs.getString("artist"),
+                        album = rs.getString("album"),
+                        excludedAtEpochMs = nowMs,
+                    )
+                }
+            }
+        }
+        conn.prepareStatement(
+            """
+            SELECT fingerprint_key, spw_track_id, normalized_path, album_key, title, artist, album
+            FROM track_status WHERE fingerprint_key = ? LIMIT 1
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, fingerprintKey)
+            ps.executeQuery().use { rs ->
+                if (rs.next()) {
+                    return ExcludedTrackRow(
+                        fingerprintKey = rs.getString("fingerprint_key"),
+                        spwTrackId = rs.getString("spw_track_id"),
+                        normalizedPath = rs.getString("normalized_path"),
+                        albumKey = rs.getString("album_key"),
+                        title = rs.getString("title"),
+                        artist = rs.getString("artist"),
+                        album = rs.getString("album"),
+                        excludedAtEpochMs = nowMs,
+                    )
+                }
+            }
+        }
+        return null
+    }
+
+    fun findExcludedCandidatesByAlbumKey(conn: Connection, albumKey: String, nowMs: Long): List<ExcludedTrackRow> {
+        val byFp = LinkedHashMap<String, ExcludedTrackRow>()
+        conn.prepareStatement(
+            """
+            SELECT fingerprint_key, spw_track_id, normalized_path, album_key, title, artist, album
+            FROM track_status WHERE album_key = ?
+            """.trimIndent(),
+        ).use { ps ->
+            ps.setString(1, albumKey)
+            ps.executeQuery().use { rs ->
+                while (rs.next()) {
+                    val fp = rs.getString("fingerprint_key")
+                    byFp[fp] = ExcludedTrackRow(
+                        fingerprintKey = fp,
+                        spwTrackId = rs.getString("spw_track_id"),
+                        normalizedPath = rs.getString("normalized_path"),
+                        albumKey = rs.getString("album_key"),
+                        title = rs.getString("title"),
+                        artist = rs.getString("artist"),
+                        album = rs.getString("album"),
+                        excludedAtEpochMs = nowMs,
+                    )
+                }
+            }
+        }
+        return byFp.values.toList()
+    }
+
+    fun loadAllExcludedTracks(): List<ExcludedTrackRow> = synchronized(dbLock) {
+        val rows = mutableListOf<ExcludedTrackRow>()
+        activeConnection().prepareStatement("SELECT * FROM user_excluded_tracks ORDER BY excluded_at DESC").use { ps ->
+            ps.executeQuery().use { rs ->
+                while (rs.next()) {
+                    rows += ExcludedTrackRow(
+                        fingerprintKey = rs.getString("fingerprint_key"),
+                        spwTrackId = rs.getString("spw_track_id"),
+                        normalizedPath = rs.getString("normalized_path"),
+                        albumKey = rs.getString("album_key"),
+                        title = rs.getString("title"),
+                        artist = rs.getString("artist"),
+                        album = rs.getString("album"),
+                        excludedAtEpochMs = rs.getLong("excluded_at"),
+                    )
+                }
+            }
+        }
+        rows
+    }
 
     /**
      * 找出并删除没有任何专辑或单曲映射引用的孤立 cover_assets 行，返回可物理清理的资产列表。
