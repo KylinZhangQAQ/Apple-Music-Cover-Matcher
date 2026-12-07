@@ -312,6 +312,16 @@ class CoverMatcherViewModel(
                 )
                 // 仅当本次搜索仍为最新有效请求时才更新候选结果，杜绝快速切换歌曲/来源时旧结果回写
                 if (manualSearchGeneration.get() != requestGen) return@launch
+                val target = snapshot.selectedTrack
+                val topScore = list.firstOrNull()?.score?.totalScore ?: 0.0
+                logger.debug(
+                    "ManualMatch",
+                    "[ManualMatch] trackIdentity=${com.applemusic.covermatcher.integration.SpwPlaybackAdapter.stableTrackIdentity(target)} " +
+                        "title=${target?.title ?: keywords} artist=${target?.artist.orEmpty()} album=${target?.album.orEmpty()} " +
+                        "storefront=${snapshot.storefront.code} keywords=$keywords searchStarted=true " +
+                        "searchResultCount=${list.size} matchResult=${if (list.isEmpty()) "EMPTY" else "TOP(${"%.1f".format(topScore)})"} " +
+                        "coverDownloaded=false coverCached=false coverPushed=false failureReason=${if (list.isEmpty()) "NO_SEARCH_RESULTS" else "NONE"}",
+                )
                 mutableManual.value = mutableManual.value.copy(
                     searching = false,
                     candidates = list,
@@ -326,6 +336,15 @@ class CoverMatcherViewModel(
                 throw cancelled
             } catch (err: Throwable) {
                 if (manualSearchGeneration.get() != requestGen) return@launch
+                val target = snapshot.selectedTrack
+                logger.debug(
+                    "ManualMatch",
+                    "[ManualMatch] trackIdentity=${com.applemusic.covermatcher.integration.SpwPlaybackAdapter.stableTrackIdentity(target)} " +
+                        "title=${target?.title ?: keywords} artist=${target?.artist.orEmpty()} album=${target?.album.orEmpty()} " +
+                        "storefront=${snapshot.storefront.code} keywords=$keywords searchStarted=true " +
+                        "searchResultCount=0 matchResult=SEARCH_ERROR coverDownloaded=false coverCached=false " +
+                        "coverPushed=false failureReason=${err.message ?: err.javaClass.simpleName}",
+                )
                 mutableManual.value = mutableManual.value.copy(
                     searching = false,
                     statusText = "搜索异常：${err.message ?: "请检查网络连接"}",

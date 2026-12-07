@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import com.applemusic.covermatcher.diagnostics.PluginLogger
+import com.applemusic.covermatcher.domain.TrackIdentity
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.WorkshopApi
@@ -35,6 +36,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.awt.RenderingHints
 import java.awt.image.BufferedImage
+import java.lang.ref.WeakReference
 import java.lang.reflect.Method
 import java.lang.reflect.Modifier
 import java.nio.file.Files
@@ -81,6 +83,42 @@ class SpwCoverDisplayAdapter(
         val path: Path,
         val normalizedPath: String,
         val lastModifiedMillis: Long,
+    )
+
+    /**
+     * 封面资源的稳定内容标识：
+     * 即使重新创建 Bitmap 或不同缓存路径指向同一张图片，只要路径+元信息一致或内容 SHA-256 相同，
+     * 即判定为同一封面资源，避免无意义重复推送触发封面切换动画。
+     */
+    data class CoverIdentity(
+        val normalizedPath: String,
+        val lastModifiedMillis: Long,
+        val fileSizeBytes: Long,
+        val contentSha256: String,
+    ) {
+        fun hasSameContent(other: CoverIdentity?): Boolean {
+            if (other == null) return false
+            if (normalizedPath == other.normalizedPath &&
+                lastModifiedMillis == other.lastModifiedMillis &&
+                fileSizeBytes == other.fileSizeBytes
+            ) {
+                return true
+            }
+            return contentSha256.isNotBlank() && contentSha256 == other.contentSha256
+        }
+
+        fun shortLabel(): String {
+            val fileName = runCatching { Path.of(normalizedPath).fileName?.toString() }.getOrNull()
+                ?: normalizedPath
+            return "$fileName|sz=$fileSizeBytes|sha=${contentSha256.take(12)}"
+        }
+    }
+
+    private data class PushedCoverState(
+        val trackIdentity: String,
+        val coverIdentity: CoverIdentity,
+        val bitmapIdentity: String,
+        val monitorRef: Any,
     )
 
     fun interface CoverPathResolver {
@@ -132,6 +170,15 @@ class SpwCoverDisplayAdapter(
     private val smtcSyncExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
         Thread(runnable, "amcm-smtc-cover-sync").apply { isDaemon = true }
     }
+
+    private val coverPushLock = Any()
+    private val coverHashCache = ConcurrentHashMap<String, String>()
+
+    @Volatile
+    private var lastPushedCover: PushedCoverState? = null
+
+    internal val coverPushExecutionCount = AtomicInteger(0)
+    internal val coverPushSkippedCount = AtomicInteger(0)
 
     @Volatile
     var compatibilityReport: SpwHostCoverTargets.CompatibilityReport = SpwHostCoverTargets.CompatibilityReport(
@@ -211,9 +258,29 @@ class SpwCoverDisplayAdapter(
     fun isInstalled(): Boolean = installed.get()
 
     /**
+     * 同一首歌曲的元数据补全通知（例如 duration 从 0 补全为真实时长、年份/曲号补全）。
+     * 仅静默更新 currentTrack 快照，绝不递增 playbackEpoch，绝不触发封面重新推送或刷新动画。
+     */
+    fun updateCurrentTrackMetadata(mediaItem: MediaItem?) {
+        if (mediaItem == null) return
+        val existing = currentTrack ?: return
+        if (SpwPlaybackAdapter.stableTrackIdentity(existing) == SpwPlaybackAdapter.stableTrackIdentity(mediaItem)) {
+            currentTrack = mediaItem
+        }
+    }
+
+    /**
      * 切歌事件通知，递增防串歌纪元令牌，记录最新曲目快照。
+     * 若调用方误对同一歌曲身份重复调用，仅静默更新元数据而不触发封面重推。
      */
     fun onTrackChanged(mediaItem: MediaItem?): Long {
+        val prevIdentity = SpwPlaybackAdapter.stableTrackIdentity(currentTrack)
+        val nextIdentity = SpwPlaybackAdapter.stableTrackIdentity(mediaItem)
+        if (currentTrack != null && mediaItem != null && prevIdentity == nextIdentity) {
+            currentTrack = mediaItem
+            return playbackEpoch.get()
+        }
+        clearLastPushedCover(closePreviousMonitorRef = true)
         val nextEpoch = playbackEpoch.incrementAndGet()
         currentTrack = mediaItem
         // 注意：切歌不会改变曲库封面映射，不递增 liveCoverRevision，避免触发歌曲列表全部可见项无意义重组
@@ -411,15 +478,33 @@ class SpwCoverDisplayAdapter(
                             val bitmap = call.args.getOrNull(1)
                             val sourceId = call.args.getOrNull(2) as? String
                             val isOwnPush = PUSHING_OWN_COVER.get() == true
-                            if (!isOwnPush && bitmap == null && overrideEnabled.get() && currentTrack != null) {
+                            if (isOwnPush) {
+                                return
+                            }
+                            val pushed = lastPushedCover
+                            val pushedRef = pushed?.monitorRef
+                            // 若宿主回调回显的正是本插件刚刚推送的同一个 RefCountedImageBitmap，直接放行且绝不再触发二次推送
+                            if (bitmap != null && pushedRef != null && bitmap === pushedRef) {
+                                logger.debug(
+                                    "CoverPush",
+                                    "[CoverPush] event=HOST_UPDATE_CALLBACK trackIdentity=${pushed.trackIdentity} " +
+                                        "metadataFingerprint=${SpwPlaybackAdapter.metadataFingerprint(currentTrack)} " +
+                                        "coverIdentity=${pushed.coverIdentity.shortLabel()} coverSource=HOST_ECHO " +
+                                        "bitmapIdentity=${pushed.bitmapIdentity} bitmapReused=true pushReason=NONE " +
+                                        "pushSkipped=true skipReason=SELF_PUSH_ECHO updateImageBitmapCalled=false",
+                                )
+                                return
+                            }
+                            if (bitmap == null && overrideEnabled.get() && currentTrack != null) {
                                 val track = currentTrack
                                 val coverFile = track?.let { item ->
                                     runCatching {
                                         resolver.resolve(trackId = item.id, songPath = item.path)
                                     }.getOrNull()
                                 }
-                                if (coverFile != null) {
-                                    // 宿主在启动/刷新竞态中会把已解码结果置为 null；有插件映射时保留上一次非空位图。
+                                if (coverFile != null && isRefAliveForAcquire(pushedRef)) {
+                                    // 宿主在启动/刷新竞态中会把已解码结果置为 null；仅当当前已推送位图仍存活时才抑制，
+                                    // 防止底栏停留在已关闭/空位图上。
                                     call.setResult(Unit)
                                     if (hookMissLogBudget.getAndIncrement() < 80) {
                                         logger.debug(TAG, "抑制宿主 null 封面，保留插件位图: ${track.title}")
@@ -427,10 +512,12 @@ class SpwCoverDisplayAdapter(
                                     return
                                 }
                             }
-                            // 在 SPW 1.20 原生透传模式下，当宿主刚为已匹配曲目加载完原始内嵌封面时，
-                            // 立即在后台将插件 Apple Music 封面补推到 PlaybackService + PlaybackMonitor + SMTC，
-                            // 防止切歌时序竞态导致原生封面覆盖掉插件封面。
-                            if (!isOwnPush && !hostSupportsMethodHookReturnOverride &&
+                            // 在 SPW 1.20 原生透传模式下处理宿主原生 PlaybackService.updateImageBitmap 回调：
+                            // 1) 若本插件已为当前曲目推送了相同的有效 Apple Music 封面，且该 monitorRef 仍存活（未 closed 且未 closeRequested），
+                            //    直接拦截宿主晚到的原生封面写入（避免底栏/播放页先闪回原图再二次推送触发无意义切歌动画），
+                            //    仅在后台静默恢复 SMTC 所需的 PlaybackService.imageBitmapOwner（不再重复调用 PlaybackMonitor.updateImageBitmap）。
+                            // 2) 若尚未推送过当前曲目的插件封面，或旧 monitorRef 已被释放/closeRequested，则立即安排重建推送。
+                            if (!hostSupportsMethodHookReturnOverride &&
                                 installed.get() && overrideEnabled.get()
                             ) {
                                 val track = currentTrack
@@ -439,10 +526,43 @@ class SpwCoverDisplayAdapter(
                                         resolver.resolve(trackId = track.id, songPath = track.path)
                                     }.getOrNull()
                                     if (coverFile != null) {
+                                        val currentTrackId = SpwPlaybackAdapter.stableTrackIdentity(track)
+                                        val resolvedIdentity = resolveCoverIdentity(coverFile)
+                                        val alreadyPushedSameAlive = pushed != null &&
+                                            resolvedIdentity != null &&
+                                            pushed.trackIdentity == currentTrackId &&
+                                            pushed.coverIdentity.hasSameContent(resolvedIdentity) &&
+                                            isRefAliveForAcquire(pushedRef)
+                                        if (alreadyPushedSameAlive) {
+                                            call.setResult(Unit)
+                                            coverPushSkippedCount.incrementAndGet()
+                                            logger.debug(
+                                                "CoverPush",
+                                                "[CoverPush] event=HOST_UPDATE_CALLBACK trackIdentity=$currentTrackId " +
+                                                    "metadataFingerprint=${SpwPlaybackAdapter.metadataFingerprint(track)} " +
+                                                    "coverIdentity=${resolvedIdentity.shortLabel()} coverSource=HOST_LATE_ORIGINAL " +
+                                                    "bitmapIdentity=${pushed.bitmapIdentity} bitmapReused=true " +
+                                                    "pushReason=SUPPRESS_HOST_OVERWRITE pushSkipped=true " +
+                                                    "skipReason=ALREADY_PUSHED_SAME_COVER updateImageBitmapCalled=false",
+                                            )
+                                            scheduleSmtcOwnerRestoreOnly(
+                                                coverFile = coverFile,
+                                                expectedEpoch = playbackEpoch.get(),
+                                                expectedTrackId = track.id,
+                                                expectedTrackIdentity = currentTrackId,
+                                                expectedCoverIdentity = resolvedIdentity,
+                                            )
+                                            return
+                                        }
                                         schedulePlaybackCoverAndSmtcSync(
                                             coverFile = coverFile,
                                             expectedEpoch = playbackEpoch.get(),
                                             expectedTrackId = track.id,
+                                            pushReason = if (pushedRef != null && !isRefAliveForAcquire(pushedRef)) {
+                                                "REBUILD_CLOSED_MONITOR_REF"
+                                            } else {
+                                                "HOST_CALLBACK_FIRST_SYNC"
+                                            },
                                         )
                                     }
                                 }
@@ -636,9 +756,11 @@ class SpwCoverDisplayAdapter(
             listThumbnailCache.clear()
             listThumbnailFastRead.clear()
         }
+        clearLastPushedCover(closePreviousMonitorRef = false)
+        coverHashCache.clear()
         inFlightListDecodes.clear()
         liveCoverRevision++
-        requestHostCoverRefresh()
+        requestHostCoverRefresh(pushReason = "COVER_CACHE_INVALIDATED", forcePush = true)
         amllCompatBridge.onCoverStateChanged(
             trackId = currentTrack?.id,
             songPath = currentTrack?.path,
@@ -664,11 +786,15 @@ class SpwCoverDisplayAdapter(
 
     /**
      * 请求宿主重新解码当前播放封面（切歌稳定、映射变更、启停插件时调用）。
-     * 若当前曲目已有独立封面，直接把 Skia 位图推入 PlaybackMonitor 状态流，
-     * 绕过宿主 isCurrentMediaItem/原始解码的竞态；否则回退到宿主自身刷新。
+     * 若当前曲目已有独立封面，经 (trackIdentity, coverIdentity) 严格去重后推入 PlaybackMonitor 状态流；
+     * 若当前曲目无独立封面或覆盖关闭，则清空已推送状态并回退到宿主原生封面刷新。
      */
-    fun requestHostCoverRefresh() {
+    fun requestHostCoverRefresh(
+        pushReason: String = "HOST_COVER_REFRESH",
+        forcePush: Boolean = false,
+    ) {
         if (!overrideEnabled.get()) {
+            clearLastPushedCover(closePreviousMonitorRef = true)
             refreshHostCurrentCover()
             return
         }
@@ -676,82 +802,217 @@ class SpwCoverDisplayAdapter(
         val coverFile = track?.let { item ->
             runCatching { resolver.resolve(trackId = item.id, songPath = item.path) }.getOrNull()
         }
-        if (coverFile != null && pushCoverToPlaybackMonitor(coverFile)) {
+        if (coverFile != null && pushCoverToPlaybackMonitor(coverFile, pushReason = pushReason, forcePush = forcePush)) {
             return
         }
+        clearLastPushedCover(closePreviousMonitorRef = true)
         refreshHostCurrentCover()
     }
 
-    /**
-     * 直接把插件封面推入宿主 PlaybackMonitor 的 imageBitmap SharedFlow。
-     *
-     * 宿主 PlaybackService.updateImageBitmap 在部分启动/刷新时序下会把结果置为 null
-     * （已用诊断 Hook 观测到 readImage 命中但 PlaybackMonitor.updateImageBitmap(null)）。
-     * 该路径只对已有映射的当前曲目生效，并复用宿主的 RefCountedImageBitmap 类型。
-     */
-    private fun pushCoverToPlaybackMonitor(coverFile: Path): Boolean {
-        val loader = hostClassLoader ?: return false
-        return runCatching {
-            val bitmap = decodeIndependentBitmap(coverFile, DEFAULT_DECODE_SIZE, DEFAULT_DECODE_SIZE)
-                ?: return false
-            val imageBitmapClass = Class.forName("androidx.compose.ui.graphics.ImageBitmap", false, loader)
-            val skiaAsset = Class.forName("androidx.compose.ui.graphics.SkiaImageAsset_skikoKt", false, loader)
-            val skiaBitmap = skiaAsset.getMethod("asSkiaBitmap", imageBitmapClass).invoke(null, bitmap)
-            val refClass = Class.forName("com.xuncorp.voxzen.image.RefCountedImageBitmap", false, loader)
-            val ctor = refClass.declaredConstructors.firstOrNull { it.parameterCount == 1 } ?: return false
-            ctor.trySetAccessible()
-            val ref = ctor.newInstance(skiaBitmap)
-            val monitorClass = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitor", false, loader)
-            val monitor = monitorClass.getField("INSTANCE").get(null)
-            val monitorKt = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitorKt", false, loader)
-            val update = findUpdateImageBitmapMethod(monitorKt) ?: return false
-            // 1. 同步更新宿主 PlaybackService.imageBitmapOwner（在 imageBitmapOwnerLock 内安全替换并释放旧 owner），
-            //    让后续 Windows SMTC (updateJMTC -> JmtcCoverFileCache) 直接读取该 Apple Music 封面。
-            val serviceUpdated = syncPlaybackServiceImageBitmapOwner(loader, ref)
-            // 2. SPW 1.20+ 在更新 PlaybackMonitor 位图前通知共享缩放缓存刷新底图源
-            runCatching {
-                val cacheKt = Class.forName("com.xuncorp.voxzen.image.ScaledImageBitmapCacheKt", false, loader)
-                val sharedCache = cacheKt.getMethod("getSharedScaledImageBitmapCache").invoke(null)
-                if (sharedCache != null) {
-                    sharedCache.javaClass.getMethod("onSourceChanged", refClass).invoke(sharedCache, ref)
-                }
+    internal fun resolveCoverIdentity(coverFile: Path): CoverIdentity? {
+        if (!Files.isRegularFile(coverFile)) return null
+        val normalized = coverFile.toAbsolutePath().normalize().toString()
+        val mtime = runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L)
+        val size = runCatching { Files.size(coverFile) }.getOrDefault(0L)
+        val hashKey = "$normalized|$mtime|$size"
+        val sha256 = coverHashCache[hashKey] ?: run {
+            val computed = runCatching { TrackIdentity.fileSha256Hex(coverFile) }.getOrDefault("")
+            if (coverHashCache.size > MAX_COVER_HASH_CACHE) {
+                coverHashCache.clear()
             }
-            // 3. 推送到 PlaybackMonitor（主播放页 + 底部播放器栏）
-            update.trySetAccessible()
-            PUSHING_OWN_COVER.set(true)
-            try {
-                if (update.parameterCount == 3) {
-                    update.invoke(null, monitor, ref, currentTrack?.id)
-                } else {
-                    update.invoke(null, monitor, ref)
-                }
-            } finally {
-                PUSHING_OWN_COVER.remove()
+            if (computed.isNotBlank()) {
+                coverHashCache[hashKey] = computed
             }
-            // 4. 异步触发宿主原生 PlaybackService.updateJMTC(mediaItem) 同步更新 Windows 系统媒体控制界面 (SMTC)
-            if (serviceUpdated) {
-                triggerPlaybackServiceJmtcUpdateAsync(
-                    loader = loader,
-                    expectedEpoch = playbackEpoch.get(),
-                    expectedTrackId = currentTrack?.id,
-                    coverFile = coverFile,
-                )
-            }
-            logger.debug(
-                TAG,
-                "已直接推送插件封面到 PlaybackMonitor(${update.parameterCount}p, sourceId=${currentTrack?.id ?: "<none>"}, " +
-                    "serviceSynced=$serviceUpdated): $coverFile",
+            computed
+        }
+        return CoverIdentity(
+            normalizedPath = normalized,
+            lastModifiedMillis = mtime,
+            fileSizeBytes = size,
+            contentSha256 = sha256,
+        )
+    }
+
+    internal fun shouldSkipDuplicatePush(
+        trackIdentity: String,
+        coverIdentity: CoverIdentity,
+        forcePush: Boolean,
+    ): Boolean {
+        if (forcePush) return false
+        val prev = lastPushedCover ?: return false
+        if (prev.trackIdentity != trackIdentity) return false
+        if (!prev.coverIdentity.hasSameContent(coverIdentity)) return false
+        // 严格校验 monitorRef 是否仍可用于 acquire()（必须同时满足 !closed && !closeRequested）；
+        // 若已被宿主关闭或标记 closeRequested，严禁跳过，必须重建开放位图防止冷启动底栏空白。
+        return isRefAliveForAcquire(prev.monitorRef)
+    }
+
+    internal fun recordPushedCoverForTest(
+        trackIdentity: String,
+        coverIdentity: CoverIdentity,
+        refToken: Any = Object(),
+    ) {
+        synchronized(coverPushLock) {
+            lastPushedCover = PushedCoverState(
+                trackIdentity = trackIdentity,
+                coverIdentity = coverIdentity,
+                bitmapIdentity = "ref@${Integer.toHexString(System.identityHashCode(refToken))}",
+                monitorRef = refToken,
             )
-            true
-        }.onFailure { error ->
-            logger.warn(TAG, "直接推送封面到 PlaybackMonitor 失败，回退宿主刷新", error)
+        }
+    }
+
+    internal fun isRefAliveForAcquire(ref: Any?): Boolean {
+        if (ref == null) return false
+        val closedByMethod = runCatching {
+            val closedMethod = ref.javaClass.declaredMethods
+                .firstOrNull { it.name.startsWith("isClosed") && it.parameterCount == 0 }
+                ?.apply { trySetAccessible() }
+            (closedMethod?.invoke(ref) as? Boolean) == true
         }.getOrDefault(false)
+        if (closedByMethod) return false
+
+        val closeRequested = runCatching {
+            val field = ref.javaClass.declaredFields
+                .firstOrNull { it.name == "closeRequested" && it.type == Boolean::class.javaPrimitiveType }
+                ?.apply { trySetAccessible() }
+            field?.getBoolean(ref) == true
+        }.getOrDefault(false)
+        return !closeRequested
+    }
+
+    private fun clearLastPushedCover(closePreviousMonitorRef: Boolean) {
+        val oldRef = synchronized(coverPushLock) {
+            val prev = lastPushedCover
+            lastPushedCover = null
+            prev?.monitorRef
+        }
+        if (closePreviousMonitorRef && oldRef is AutoCloseable) {
+            runCatching { oldRef.close() }
+        }
+    }
+
+    private fun createHostRefCountedBitmap(
+        loader: ClassLoader,
+        coverFile: Path,
+    ): Pair<Any, Class<*>>? {
+        val bitmap = decodeIndependentBitmap(coverFile, DEFAULT_DECODE_SIZE, DEFAULT_DECODE_SIZE)
+            ?: return null
+        val imageBitmapClass = Class.forName("androidx.compose.ui.graphics.ImageBitmap", false, loader)
+        val skiaAsset = Class.forName("androidx.compose.ui.graphics.SkiaImageAsset_skikoKt", false, loader)
+        val skiaBitmap = skiaAsset.getMethod("asSkiaBitmap", imageBitmapClass).invoke(null, bitmap)
+        val refClass = Class.forName("com.xuncorp.voxzen.image.RefCountedImageBitmap", false, loader)
+        val ctor = refClass.declaredConstructors.firstOrNull { it.parameterCount == 1 } ?: return null
+        ctor.trySetAccessible()
+        return ctor.newInstance(skiaBitmap) to refClass
+    }
+
+    /**
+     * 直接把插件封面推入宿主 PlaybackMonitor 的 imageBitmap SharedFlow，并同步 PlaybackService 与 Windows SMTC。
+     *
+     * 关键生命周期设计：
+     * - 为 PlaybackMonitor（主播放页 + 底部栏）与 PlaybackService.imageBitmapOwner（Windows SMTC）
+     *   分别构造独立的 RefCountedImageBitmap（monitorRef 与 serviceRef，均复用内存缩放 BufferedImage，零额外磁盘 I/O）：
+     *   即使宿主冷启动晚到的 PlaybackService.updateImageBitmap 关闭了 serviceRef，PlaybackMonitor 持有的 monitorRef
+     *   仍保持 100% 开放有效（closed=false, closeRequested=false），彻底杜绝冷启动底栏空白封面；
+     * - 内置 (trackIdentity, coverIdentity, monitorRef存活) 强去重，避免同曲同图重复触发切换动画。
+     */
+    private fun pushCoverToPlaybackMonitor(
+        coverFile: Path,
+        pushReason: String = "NEW_COVER_RESOURCE",
+        forcePush: Boolean = false,
+    ): Boolean {
+        val loader = hostClassLoader ?: return false
+        val track = currentTrack
+        val trackIdentity = SpwPlaybackAdapter.stableTrackIdentity(track)
+        val metaFp = SpwPlaybackAdapter.metadataFingerprint(track)
+        val coverIdentity = resolveCoverIdentity(coverFile) ?: return false
+
+        synchronized(coverPushLock) {
+            if (shouldSkipDuplicatePush(trackIdentity, coverIdentity, forcePush)) {
+                coverPushSkippedCount.incrementAndGet()
+                val prevBitmapId = lastPushedCover?.bitmapIdentity ?: "<reused>"
+                logger.debug(
+                    "CoverPush",
+                    "[CoverPush] event=COVER_PUSH trackIdentity=$trackIdentity metadataFingerprint=$metaFp " +
+                        "coverIdentity=${coverIdentity.shortLabel()} coverSource=APPLE_MUSIC_CACHE " +
+                        "bitmapIdentity=$prevBitmapId bitmapReused=true pushReason=$pushReason " +
+                        "pushSkipped=true skipReason=SAME_TRACK_AND_SAME_COVER updateImageBitmapCalled=false",
+                )
+                return true
+            }
+
+            return runCatching {
+                val (monitorRef, refClass) = createHostRefCountedBitmap(loader, coverFile) ?: return false
+                val serviceRef = createHostRefCountedBitmap(loader, coverFile)?.first
+                val bitmapIdentity = "ref@${Integer.toHexString(System.identityHashCode(monitorRef))}"
+                val monitorClass = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitor", false, loader)
+                val monitor = monitorClass.getField("INSTANCE").get(null)
+                val monitorKt = Class.forName("com.xuncorp.voxzen.service.PlaybackMonitorKt", false, loader)
+                val update = findUpdateImageBitmapMethod(monitorKt) ?: return false
+                // 1. 使用独立的 serviceRef 同步宿主 PlaybackService.imageBitmapOwner（供 Windows SMTC 读取），
+                //    与 monitorRef 所有权完全隔离，防止宿主晚到 updateImageBitmap 关闭 monitorRef。
+                val serviceUpdated = serviceRef != null && syncPlaybackServiceImageBitmapOwner(loader, serviceRef)
+                // 2. SPW 1.20+ 在更新 PlaybackMonitor 位图前通知共享缩放缓存刷新底图源
+                runCatching {
+                    val cacheKt = Class.forName("com.xuncorp.voxzen.image.ScaledImageBitmapCacheKt", false, loader)
+                    val sharedCache = cacheKt.getMethod("getSharedScaledImageBitmapCache").invoke(null)
+                    if (sharedCache != null) {
+                        sharedCache.javaClass.getMethod("onSourceChanged", refClass).invoke(sharedCache, monitorRef)
+                    }
+                }
+                // 3. 推送独立的 monitorRef 到 PlaybackMonitor（主播放页 + 底部播放器栏）
+                update.trySetAccessible()
+                PUSHING_OWN_COVER.set(true)
+                try {
+                    if (update.parameterCount == 3) {
+                        update.invoke(null, monitor, monitorRef, track?.id)
+                    } else {
+                        update.invoke(null, monitor, monitorRef)
+                    }
+                } finally {
+                    PUSHING_OWN_COVER.remove()
+                }
+                val previousMonitorRef = lastPushedCover?.monitorRef
+                lastPushedCover = PushedCoverState(
+                    trackIdentity = trackIdentity,
+                    coverIdentity = coverIdentity,
+                    bitmapIdentity = bitmapIdentity,
+                    monitorRef = monitorRef,
+                )
+                // 安全释放上一首/上一版被替换掉的 monitorRef（宿主引用计数归零后自动销毁原生 Skia 内存）
+                if (previousMonitorRef != null && previousMonitorRef !== monitorRef && previousMonitorRef is AutoCloseable) {
+                    runCatching { previousMonitorRef.close() }
+                }
+                coverPushExecutionCount.incrementAndGet()
+                // 4. 异步触发宿主原生 PlaybackService.updateJMTC(mediaItem) 同步更新 Windows 系统媒体控制界面 (SMTC)
+                if (serviceUpdated) {
+                    triggerPlaybackServiceJmtcUpdateAsync(
+                        loader = loader,
+                        expectedEpoch = playbackEpoch.get(),
+                        expectedTrackId = track?.id,
+                        coverFile = coverFile,
+                    )
+                }
+                logger.debug(
+                    "CoverPush",
+                    "[CoverPush] event=COVER_PUSH trackIdentity=$trackIdentity metadataFingerprint=$metaFp " +
+                        "coverIdentity=${coverIdentity.shortLabel()} coverSource=APPLE_MUSIC_CACHE " +
+                        "bitmapIdentity=$bitmapIdentity bitmapReused=false pushReason=$pushReason " +
+                        "pushSkipped=false skipReason=NONE serviceSynced=$serviceUpdated updateImageBitmapCalled=true",
+                )
+                true
+            }.onFailure { error ->
+                logger.warn(TAG, "直接推送封面到 PlaybackMonitor 失败，回退宿主刷新", error)
+            }.getOrDefault(false)
+        }
     }
 
     private fun schedulePlaybackCoverAndSmtcSync(
         coverFile: Path,
         expectedEpoch: Long,
         expectedTrackId: String?,
+        pushReason: String,
     ) {
         runCatching {
             smtcSyncExecutor.execute {
@@ -763,7 +1024,44 @@ class SpwCoverDisplayAdapter(
                 ) {
                     return@execute
                 }
-                pushCoverToPlaybackMonitor(coverFile)
+                pushCoverToPlaybackMonitor(coverFile, pushReason = pushReason, forcePush = false)
+            }
+        }
+    }
+
+    /**
+     * 仅恢复宿主 PlaybackService.imageBitmapOwner 并同步 Windows SMTC，
+     * 绝不再次调用 PlaybackMonitor.updateImageBitmap，从而在阻止底栏重复切歌动画的同时确保 SMTC 显示 Apple Music 封面。
+     */
+    private fun scheduleSmtcOwnerRestoreOnly(
+        coverFile: Path,
+        expectedEpoch: Long,
+        expectedTrackId: String?,
+        expectedTrackIdentity: String,
+        expectedCoverIdentity: CoverIdentity,
+    ) {
+        val loader = hostClassLoader ?: return
+        runCatching {
+            smtcSyncExecutor.execute {
+                if (!installed.get() || !overrideEnabled.get()) return@execute
+                if (playbackEpoch.get() != expectedEpoch) return@execute
+                val active = currentTrack
+                if (SpwPlaybackAdapter.stableTrackIdentity(active) != expectedTrackIdentity) return@execute
+                val pushed = lastPushedCover ?: return@execute
+                if (pushed.trackIdentity != expectedTrackIdentity ||
+                    !pushed.coverIdentity.hasSameContent(expectedCoverIdentity)
+                ) {
+                    return@execute
+                }
+                val (smtcRef, _) = createHostRefCountedBitmap(loader, coverFile) ?: return@execute
+                if (syncPlaybackServiceImageBitmapOwner(loader, smtcRef)) {
+                    triggerPlaybackServiceJmtcUpdateAsync(
+                        loader = loader,
+                        expectedEpoch = expectedEpoch,
+                        expectedTrackId = expectedTrackId,
+                        coverFile = coverFile,
+                    )
+                }
             }
         }
     }
@@ -1250,6 +1548,8 @@ class SpwCoverDisplayAdapter(
             listThumbnailCache.clear()
             listThumbnailFastRead.clear()
         }
+        clearLastPushedCover(closePreviousMonitorRef = true)
+        coverHashCache.clear()
         inFlightListDecodes.clear()
         currentTrack = null
         bumpLiveCoverRevisionOnUiThread()
@@ -1311,6 +1611,7 @@ class SpwCoverDisplayAdapter(
         private const val MAX_BITMAP_CACHE = 24
         private const val MAX_LIST_THUMBNAIL_CACHE = 256
         private const val MAX_CONCURRENT_LIST_DECODES = 2
+        private const val MAX_COVER_HASH_CACHE = 64
 
         internal const val DEFAULT_MASK_MODIFIER = 1 shl 3       // param index 3 -> 8
         internal const val DEFAULT_MASK_CONTENT_SCALE = 1 shl 4  // param index 4 -> 16

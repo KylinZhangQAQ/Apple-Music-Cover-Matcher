@@ -25,6 +25,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.coroutineContext
 
 /**
@@ -96,6 +97,20 @@ class AutoMatchService(
 
     @Volatile
     private var lastTaskTracks: List<LocalTrack> = emptyList()
+
+    // 播放时静默匹配的任务去重表（按稳定 trackIdentity 防并发重复搜索）
+    private val inFlightSilentTracks = ConcurrentHashMap.newKeySet<String>()
+
+    private fun stableTrackIdentity(track: LocalTrack): String {
+        val cleanId = track.spwTrackId.trim()
+        if (cleanId.isNotBlank()) return "id:$cleanId"
+        val normPath = track.normalizedPath.trim()
+        if (normPath.isNotBlank()) return "path:$normPath"
+        return "meta:${track.title.trim().lowercase()}|${track.primaryArtist.trim().lowercase()}|${track.album.trim().lowercase()}"
+    }
+
+    private fun isMetadataReadyForAutoMatch(track: LocalTrack): Boolean =
+        track.title.isNotBlank() && (track.primaryArtist.isNotBlank() || track.album.isNotBlank())
 
     private fun rowKey(track: LocalTrack): String =
         track.identity.fingerprintKey + "|" + track.spwTrackId
@@ -325,55 +340,159 @@ class AutoMatchService(
 
     /**
      * 播放时对单首未匹配歌曲执行静默后台匹配（当用户在设置开启 autoMatchOnTrackPlay 时调用）。
-     * 严格尊重用户主动删除/排除状态：已排除的曲目绝不会在播放或重启时自动恢复覆盖。
+     * - 严格尊重用户主动删除/排除状态：已排除的曲目绝不会在播放或重启时自动恢复覆盖；
+     * - 按 trackIdentity 进行并发防重入，避免同一首歌同时发起多个搜索任务；
+     * - 元数据不完整（如仅标题、缺少歌手和专辑）时跳过搜索等待后续元数据补全触发；
+     * - 遇到网络/接口瞬态异常时执行最多 1 次有界重试；
+     * - 输出完整 [AutoMatch] 阶段诊断日志，便于与 [ManualMatch] 逐阶段对照。
      */
-    suspend fun matchSingleTrackSilentlyIfMissing(track: LocalTrack): Boolean {
-        if (repository.hasAnyEffectiveCover(track) || repository.isTrackExcluded(track)) return false
-        val startedAtMs = System.currentTimeMillis()
-        val settings = settingsProvider()
-        val engine = MatchingEngine(
-            highConfidenceThreshold = settings.highConfidenceThreshold,
-            mediumConfidenceThreshold = settings.mediumConfidenceThreshold,
-            debugLogger = { msg -> logger?.debug("MatchingEngine", msg) },
-        )
-        searchProvider.preferredStorefront = settings.preferredStorefront
-        searchProvider.optionalDeveloperToken = settings.optionalDeveloperToken
+    suspend fun matchSingleTrackSilentlyIfMissing(
+        track: LocalTrack,
+        triggerReason: String = "TRACK_SETTLED",
+    ): Boolean {
+        val trackIdKey = stableTrackIdentity(track)
+        val metaFp = "${track.title}|${track.artist}|${track.album}|dur=${track.durationMs}|y=${track.year}|n=${track.trackNumber}"
+        val metadataReady = isMetadataReadyForAutoMatch(track)
 
-        val rawCandidates = searchProvider.searchForTrack(track, limit = 12)
-        var decision = engine.rankAndDecide(track, rawCandidates, albumTracks = listOf(track))
-        if (decision.confidence != MatchConfidence.HIGH && shouldTryCrossRegionFallback(track)) {
-            val queried = rawCandidates.mapTo(HashSet()) { it.storefront.uppercase() }
-                .ifEmpty { setOf(settings.preferredStorefront.code.uppercase()) }
-            val extra = searchProvider.searchAdditionalStorefrontsForTrack(track, queried, limit = 12)
-            if (extra.isNotEmpty()) {
-                decision = engine.rankAndDecide(track, rawCandidates + extra, albumTracks = listOf(track))
-            }
+        fun logAutoMatch(
+            cacheHit: Boolean = false,
+            searchStarted: Boolean = false,
+            searchResultCount: Int = 0,
+            matchResult: String = "NONE",
+            coverDownloaded: Boolean = false,
+            coverCached: Boolean = false,
+            coverPushed: Boolean = false,
+            pushSkipped: Boolean = false,
+            failureReason: String = "NONE",
+        ) {
+            logger?.debug(
+                "AutoMatch",
+                "[AutoMatch] trackIdentity=$trackIdKey metadataFingerprint=$metaFp " +
+                    "title=${track.title} artist=${track.artist} album=${track.album} " +
+                    "triggerReason=$triggerReason metadataReady=$metadataReady cacheHit=$cacheHit " +
+                    "searchStarted=$searchStarted searchResultCount=$searchResultCount " +
+                    "matchResult=$matchResult coverDownloaded=$coverDownloaded coverCached=$coverCached " +
+                    "coverPushed=$coverPushed pushSkipped=$pushSkipped failureReason=$failureReason",
+            )
         }
-        // 竞态防护：若网络查询期间用户删除了该歌曲封面或将其排除，放弃写入
+
+        if (repository.hasAnyEffectiveCover(track)) {
+            logAutoMatch(cacheHit = true, matchResult = "ALREADY_MAPPED", coverCached = true, pushSkipped = true)
+            return false
+        }
         if (repository.isTrackExcluded(track)) {
-            logger?.debug("AutoMatchService", "静默匹配结束但曲目已被用户排除，跳过写入: ${track.title} (startedAt=$startedAtMs)")
+            logAutoMatch(matchResult = "USER_EXCLUDED", pushSkipped = true, failureReason = "USER_EXCLUDED")
             return false
         }
-        val winner = decision.bestCandidate
-        if (decision.confidence == MatchConfidence.HIGH && winner != null) {
-            val targetScope = if (track.identity.albumKey != null) CoverScope.ALBUM_DEFAULT else CoverScope.TRACK_OVERRIDE
-            applyService.applyCandidate(
-                targetTracks = listOf(track),
-                candidate = winner.candidate,
-                scope = targetScope,
-                matchScore = winner.score.totalScore,
-                isManual = false,
-                quality = settings.preferredQuality,
-            )
-            return true
-        } else {
-            repository.recordTrackMatchOutcome(
-                track = track,
-                confidence = decision.confidence,
-                bestScore = winner?.score?.totalScore ?: 0.0,
-                pendingCandidate = winner?.takeIf { decision.confidence == MatchConfidence.MEDIUM },
-            )
+        if (!metadataReady) {
+            logAutoMatch(matchResult = "WAITING_METADATA", pushSkipped = true, failureReason = "INCOMPLETE_METADATA")
             return false
+        }
+        if (!inFlightSilentTracks.add(trackIdKey)) {
+            logAutoMatch(matchResult = "IN_FLIGHT_DEDUP", pushSkipped = true, failureReason = "DUPLICATE_IN_FLIGHT")
+            return false
+        }
+
+        try {
+            val startedAtMs = System.currentTimeMillis()
+            val settings = settingsProvider()
+            val engine = MatchingEngine(
+                highConfidenceThreshold = settings.highConfidenceThreshold,
+                mediumConfidenceThreshold = settings.mediumConfidenceThreshold,
+                debugLogger = { msg -> logger?.debug("MatchingEngine", msg) },
+            )
+            searchProvider.preferredStorefront = settings.preferredStorefront
+            searchProvider.optionalDeveloperToken = settings.optionalDeveloperToken
+
+            var rawCandidates = emptyList<com.applemusic.covermatcher.domain.MatchCandidate>()
+            var lastError: Throwable? = null
+            // 最多执行 1 次瞬态异常重试（共 2 次尝试），避免无限重试
+            for (attempt in 1..2) {
+                try {
+                    rawCandidates = searchProvider.searchForTrack(track, limit = 12)
+                    lastError = null
+                    break
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (err: Throwable) {
+                    lastError = err
+                    if (attempt == 1) {
+                        delay(400L)
+                    }
+                }
+            }
+            if (lastError != null) {
+                logAutoMatch(
+                    searchStarted = true,
+                    searchResultCount = 0,
+                    matchResult = "SEARCH_ERROR",
+                    failureReason = lastError.message ?: lastError.javaClass.simpleName,
+                )
+                return false
+            }
+
+            var allCandidates = rawCandidates
+            var decision = engine.rankAndDecide(track, allCandidates, albumTracks = listOf(track))
+            if (decision.confidence != MatchConfidence.HIGH && shouldTryCrossRegionFallback(track)) {
+                val queried = allCandidates.mapTo(HashSet()) { it.storefront.uppercase() }
+                    .ifEmpty { setOf(settings.preferredStorefront.code.uppercase()) }
+                val extra = runCatching {
+                    searchProvider.searchAdditionalStorefrontsForTrack(track, queried, limit = 12)
+                }.getOrDefault(emptyList())
+                if (extra.isNotEmpty()) {
+                    allCandidates = allCandidates + extra
+                    decision = engine.rankAndDecide(track, allCandidates, albumTracks = listOf(track))
+                }
+            }
+            // 竞态防护：若网络查询期间用户删除了该歌曲封面或将其排除，放弃写入
+            if (repository.isTrackExcluded(track)) {
+                logAutoMatch(
+                    searchStarted = true,
+                    searchResultCount = allCandidates.size,
+                    matchResult = "EXCLUDED_DURING_SEARCH",
+                    pushSkipped = true,
+                    failureReason = "USER_EXCLUDED_RACE(startedAt=$startedAtMs)",
+                )
+                return false
+            }
+            val winner = decision.bestCandidate
+            if (decision.confidence == MatchConfidence.HIGH && winner != null) {
+                val targetScope = if (track.identity.albumKey != null) CoverScope.ALBUM_DEFAULT else CoverScope.TRACK_OVERRIDE
+                applyService.applyCandidate(
+                    targetTracks = listOf(track),
+                    candidate = winner.candidate,
+                    scope = targetScope,
+                    matchScore = winner.score.totalScore,
+                    isManual = false,
+                    quality = settings.preferredQuality,
+                )
+                logAutoMatch(
+                    searchStarted = true,
+                    searchResultCount = allCandidates.size,
+                    matchResult = "HIGH(${"%.1f".format(winner.score.totalScore)})",
+                    coverDownloaded = true,
+                    coverCached = true,
+                    coverPushed = true,
+                )
+                return true
+            } else {
+                repository.recordTrackMatchOutcome(
+                    track = track,
+                    confidence = decision.confidence,
+                    bestScore = winner?.score?.totalScore ?: 0.0,
+                    pendingCandidate = winner?.takeIf { decision.confidence == MatchConfidence.MEDIUM },
+                )
+                logAutoMatch(
+                    searchStarted = true,
+                    searchResultCount = allCandidates.size,
+                    matchResult = "${decision.confidence}(${"%.1f".format(winner?.score?.totalScore ?: 0.0)})",
+                    pushSkipped = true,
+                    failureReason = if (allCandidates.isEmpty()) "NO_SEARCH_RESULTS" else "CONFIDENCE_BELOW_HIGH",
+                )
+                return false
+            }
+        } finally {
+            inFlightSilentTracks.remove(trackIdKey)
         }
     }
 

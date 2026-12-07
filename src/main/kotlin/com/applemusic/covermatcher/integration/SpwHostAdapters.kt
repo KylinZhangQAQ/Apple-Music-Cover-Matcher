@@ -119,6 +119,7 @@ class SpwPlaybackAdapter(
     private val displayAdapter: SpwCoverDisplayAdapter,
     private val logger: PluginLogger,
     private val onNewTrackSettled: (LocalTrack, Long) -> Unit = { _, _ -> },
+    private val onTrackMetadataCompleted: (LocalTrack, Long) -> Unit = { _, _ -> },
 ) : AutoCloseable {
 
     data class PlaybackSnapshot(
@@ -156,24 +157,44 @@ class SpwPlaybackAdapter(
     fun onExtensionTrackLoading(mediaItem: MediaItem) {
         if (closed) return
         val prelimTrack = SpwLibraryAdapter.run { mediaItem.toLocalTrack() }
-        publishIfChanged(prelimTrack)
+        publishIfChanged(prelimTrack, rawMediaItem = mediaItem, eventName = "EXTENSION_TRACK_LOADING")
         // 异步补全完整 12 字段 MediaItem（如时长、年份）
         worker.execute {
-            if (!closed) runCatching { refreshCurrentTrackFromHost() }
+            if (!closed) runCatching { refreshCurrentTrackFromHost("METADATA_REFRESH") }
         }
     }
 
     fun onExtensionIsPlayingChanged(isPlaying: Boolean) {
         if (closed) return
-        mutableState.value = mutableState.value.copy(isPlaying = isPlaying)
+        val prev = mutableState.value
+        if (prev.isPlaying == isPlaying) return
+        mutableState.value = prev.copy(isPlaying = isPlaying)
+        logger.debug(
+            "CoverPush",
+            "[CoverPush] event=IS_PLAYING_CHANGED trackIdentity=${stableTrackIdentity(prev.currentTrack)} " +
+                "metadataFingerprint=${metadataFingerprint(prev.currentTrack)} coverIdentity=<unchanged> " +
+                "coverSource=PLAYBACK_STATE bitmapIdentity=<reused> pushReason=NONE pushSkipped=true " +
+                "skipReason=PLAYBACK_STATE_ONLY isPlaying=$isPlaying playbackState=${prev.state} " +
+                "durationChanged=false fingerprintChanged=false updateImageBitmapCalled=false",
+        )
     }
 
     fun onExtensionStateChanged(playbackState: PlaybackExtensionPoint.State) {
         if (closed) return
-        mutableState.value = mutableState.value.copy(state = playbackState)
+        val prev = mutableState.value
+        if (prev.state == playbackState) return
+        mutableState.value = prev.copy(state = playbackState)
+        logger.debug(
+            "CoverPush",
+            "[CoverPush] event=PLAYBACK_STATE_CHANGED trackIdentity=${stableTrackIdentity(prev.currentTrack)} " +
+                "metadataFingerprint=${metadataFingerprint(prev.currentTrack)} coverIdentity=<unchanged> " +
+                "coverSource=PLAYBACK_STATE bitmapIdentity=<reused> pushReason=NONE pushSkipped=true " +
+                "skipReason=PLAYBACK_STATE_ONLY isPlaying=${prev.isPlaying} playbackState=$playbackState " +
+                "durationChanged=false fingerprintChanged=false updateImageBitmapCalled=false",
+        )
     }
 
-    fun refreshCurrentTrackFromHost(): LocalTrack? {
+    fun refreshCurrentTrackFromHost(eventName: String = "HOST_POLL"): LocalTrack? {
         if (closed) return null
         if (!runCatching { WorkshopApi.manager.isPermissionGranted(PluginPermission.LIBRARY_READ) }.getOrDefault(false)) {
             return null
@@ -184,25 +205,20 @@ class SpwPlaybackAdapter(
             it.id.isNotBlank() || it.path.isNotBlank() || it.title.isNotBlank()
         }?.let { SpwLibraryAdapter.run { it.toLocalTrack() } }
 
-        publishIfChanged(localTrack, playing, rawMediaItem = mediaItem)
+        publishIfChanged(localTrack, playing, rawMediaItem = mediaItem, eventName = eventName)
         return localTrack
     }
 
-    private fun publishIfChanged(
+    internal fun publishIfChanged(
         nextTrack: LocalTrack?,
         playing: Boolean = mutableState.value.isPlaying,
         rawMediaItem: MediaItem? = null,
+        eventName: String = "TRACK_UPDATE",
     ) {
         val prev = mutableState.value
-        val sameTrack = prev.currentTrack?.identity?.fingerprintKey == nextTrack?.identity?.fingerprintKey &&
-            prev.currentTrack?.normalizedPath == nextTrack?.normalizedPath
-        if (sameTrack) {
-            if (prev.isPlaying != playing || prev.currentTrack != nextTrack) {
-                mutableState.value = prev.copy(currentTrack = nextTrack, isPlaying = playing)
-            }
-            return
-        }
-
+        val prevTrackIdentity = stableTrackIdentity(prev.currentTrack)
+        val nextTrackIdentity = stableTrackIdentity(nextTrack)
+        val sameTrack = prevTrackIdentity == nextTrackIdentity
         val mediaForAdapter = rawMediaItem ?: nextTrack?.let {
             MediaItem(
                 title = it.title,
@@ -215,6 +231,37 @@ class SpwPlaybackAdapter(
                 readable = it.readable,
             )
         }
+
+        if (sameTrack) {
+            val prevMetaFp = metadataFingerprint(prev.currentTrack)
+            val nextMetaFp = metadataFingerprint(nextTrack)
+            val metadataChanged = prevMetaFp != nextMetaFp
+            val durationChanged = prev.currentTrack?.durationMs != nextTrack?.durationMs
+            val fingerprintChanged = prev.currentTrack?.identity?.fingerprintKey != nextTrack?.identity?.fingerprintKey
+            if (prev.isPlaying != playing || prev.currentTrack != nextTrack) {
+                mutableState.value = prev.copy(currentTrack = nextTrack, isPlaying = playing)
+            }
+            if (metadataChanged) {
+                displayAdapter.updateCurrentTrackMetadata(mediaForAdapter)
+                logger.debug(
+                    "CoverPush",
+                    "[CoverPush] event=$eventName trackIdentity=$nextTrackIdentity " +
+                        "metadataFingerprint=$nextMetaFp coverIdentity=<unchanged> " +
+                        "coverSource=PLAYBACK_METADATA bitmapIdentity=<reused> pushReason=NONE pushSkipped=true " +
+                        "skipReason=SAME_TRACK_METADATA_ONLY isPlaying=$playing playbackState=${prev.state} " +
+                        "durationChanged=$durationChanged fingerprintChanged=$fingerprintChanged " +
+                        "updateImageBitmapCalled=false",
+                )
+                if (nextTrack != null && (durationChanged ||
+                        prev.currentTrack?.artist.isNullOrBlank() && nextTrack.artist.isNotBlank() ||
+                        prev.currentTrack?.album.isNullOrBlank() && nextTrack.album.isNotBlank())
+                ) {
+                    onTrackMetadataCompleted(nextTrack, prev.epoch)
+                }
+            }
+            return
+        }
+
         val newEpoch = displayAdapter.onTrackChanged(mediaForAdapter)
         mutableState.value = prev.copy(
             currentTrack = nextTrack,
@@ -222,7 +269,10 @@ class SpwPlaybackAdapter(
             epoch = newEpoch,
         )
         if (nextTrack != null) {
-            logger.debug("SpwPlaybackAdapter", "切歌已识别 [epoch=$newEpoch]: ${nextTrack.title} - ${nextTrack.artist}")
+            logger.debug(
+                "SpwPlaybackAdapter",
+                "切歌已识别 [epoch=$newEpoch, trackIdentity=$nextTrackIdentity]: ${nextTrack.title} - ${nextTrack.artist}",
+            )
             onNewTrackSettled(nextTrack, newEpoch)
         }
     }
@@ -241,5 +291,42 @@ class SpwPlaybackAdapter(
     override fun close() {
         closed = true
         worker.shutdownNow()
+    }
+
+    companion object {
+        /**
+         * 稳定的歌曲身份标识（与 duration/年份/曲号等元数据完整度彻底解耦）。
+         * 优先使用 SPW 曲库唯一 ID，其次使用规范化文件路径，最后使用不含 duration 的标题/艺人/专辑组合。
+         */
+        fun stableTrackIdentity(track: LocalTrack?): String {
+            if (track == null) return "<none>"
+            val cleanId = track.spwTrackId.trim()
+            if (cleanId.isNotBlank()) return "id:$cleanId"
+            val normPath = track.normalizedPath.trim()
+            if (normPath.isNotBlank()) return "path:$normPath"
+            return "meta:${track.title.trim().lowercase()}|${track.primaryArtist.trim().lowercase()}|${track.album.trim().lowercase()}"
+        }
+
+        fun stableTrackIdentity(mediaItem: MediaItem?): String {
+            if (mediaItem == null) return "<none>"
+            val cleanId = mediaItem.id.trim()
+            if (cleanId.isNotBlank()) return "id:$cleanId"
+            val normPath = LocalTrack.normalizePath(mediaItem.path)
+            if (normPath.isNotBlank()) return "path:$normPath"
+            return "meta:${mediaItem.title.trim().lowercase()}|${mediaItem.artist.trim().lowercase()}|${mediaItem.album.trim().lowercase()}"
+        }
+
+        /**
+         * 歌曲元数据完整度指纹（包含 duration、年份、曲号等），用于观测元数据补全而不触发切歌。
+         */
+        fun metadataFingerprint(track: LocalTrack?): String {
+            if (track == null) return "<none>"
+            return "${track.title}|${track.artist}|${track.album}|dur=${track.durationMs}|y=${track.year}|n=${track.trackNumber}"
+        }
+
+        fun metadataFingerprint(mediaItem: MediaItem?): String {
+            if (mediaItem == null) return "<none>"
+            return "${mediaItem.title}|${mediaItem.artist}|${mediaItem.album}|dur=${mediaItem.duration}|y=${mediaItem.year}|n=${mediaItem.number}"
+        }
     }
 }

@@ -34,7 +34,10 @@ Desktop.ini
 *.db-wal
 *.db-shm
 CHANGELOG_AI.md
+ANTIGRAVITY_LOG.md
 ANTIGRAVITY_WORKLOG.md
 DEEPSEEK_WORKLOG.md
+gradlecache/
+dist/
 release-upload/
 .tools/

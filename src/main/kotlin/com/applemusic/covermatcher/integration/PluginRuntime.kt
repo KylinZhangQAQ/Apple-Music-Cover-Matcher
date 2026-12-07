@@ -151,13 +151,16 @@ object PluginRuntime {
             onNewTrackSettled = { track, epoch ->
                 // 宿主自身的首次封面解码可能早于播放器稳定/映射就绪；稳定后主动请求重新解码。
                 if (displayAdapter.isInstalled()) {
-                    displayAdapter.requestHostCoverRefresh()
+                    displayAdapter.requestHostCoverRefresh(pushReason = "NEW_TRACK_SETTLED")
                 }
                 if (settingsStore.state.value.autoMatchOnTrackPlay) {
                     backgroundScope.launch {
                         runCatching {
                             if (displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
-                                val applied = autoMatchService.matchSingleTrackSilentlyIfMissing(track)
+                                val applied = autoMatchService.matchSingleTrackSilentlyIfMissing(
+                                    track = track,
+                                    triggerReason = "NEW_TRACK_SETTLED",
+                                )
                                 if (applied && displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
                                     coverResolver.invalidateCache("auto-match-track")
                                     displayAdapter.invalidateCoverCache()
@@ -165,6 +168,30 @@ object PluginRuntime {
                             }
                         }.onFailure { err ->
                             logger.debug("PluginRuntime", "后台自动封面匹配未完成: ${err.message}")
+                        }
+                    }
+                }
+            },
+            onTrackMetadataCompleted = { track, epoch ->
+                // 元数据补全绝不重推已有封面，但若该曲目尚未有有效封面且开启播放时自动匹配，允许补做一次匹配评估
+                if (settingsStore.state.value.autoMatchOnTrackPlay &&
+                    !repository.hasAnyEffectiveCover(track) &&
+                    !repository.isTrackExcluded(track)
+                ) {
+                    backgroundScope.launch {
+                        runCatching {
+                            if (displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
+                                val applied = autoMatchService.matchSingleTrackSilentlyIfMissing(
+                                    track = track,
+                                    triggerReason = "METADATA_COMPLETED",
+                                )
+                                if (applied && displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
+                                    coverResolver.invalidateCache("auto-match-metadata-completed")
+                                    displayAdapter.invalidateCoverCache()
+                                }
+                            }
+                        }.onFailure { err ->
+                            logger.debug("PluginRuntime", "元数据补全后自动封面匹配未完成: ${err.message}")
                         }
                     }
                 }
@@ -216,10 +243,10 @@ object PluginRuntime {
                         autoMatchService.recoverPersistedItems(tracks)
                     }
                 }
-                // 曲库映射与当前播放稳定后，再请求宿主重新解码一次，避免启动竞态。
+                // 曲库映射与当前播放稳定后，再请求宿主重新解码一次（已推送同曲同封面时自动去重跳过）。
                 delay(800)
                 if (displayAdapter.isInstalled()) {
-                    displayAdapter.requestHostCoverRefresh()
+                    displayAdapter.requestHostCoverRefresh(pushReason = "STARTUP_SETTLE_CHECK")
                 }
             }
         }
