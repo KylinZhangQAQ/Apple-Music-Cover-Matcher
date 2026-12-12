@@ -114,7 +114,7 @@ class SpwCoverDisplayAdapter(
         }
     }
 
-    private data class PushedCoverState(
+    internal data class PushedCoverState(
         val trackIdentity: String,
         val coverIdentity: CoverIdentity,
         val bitmapIdentity: String,
@@ -173,12 +173,29 @@ class SpwCoverDisplayAdapter(
 
     private val coverPushLock = Any()
     private val coverHashCache = ConcurrentHashMap<String, String>()
+    private val failedCoverIdentities = ConcurrentHashMap.newKeySet<String>()
 
     @Volatile
     private var lastPushedCover: PushedCoverState? = null
 
     internal val coverPushExecutionCount = AtomicInteger(0)
     internal val coverPushSkippedCount = AtomicInteger(0)
+
+    internal enum class HostCoverDecisionAction {
+        ALLOW_HOST,
+        FALLBACK_ALLOW_HOST,
+        BLOCK_HOST_ALREADY_PUSHED,
+        BLOCK_HOST_AND_PUSH_CACHE,
+    }
+
+    internal data class HostCoverDecision(
+        val action: HostCoverDecisionAction,
+        val reason: String,
+        val trackIdentity: String,
+        val epoch: Long,
+        val coverFile: Path? = null,
+        val coverIdentity: CoverIdentity? = null,
+    )
 
     @Volatile
     var compatibilityReport: SpwHostCoverTargets.CompatibilityReport = SpwHostCoverTargets.CompatibilityReport(
@@ -513,57 +530,85 @@ class SpwCoverDisplayAdapter(
                                 }
                             }
                             // 在 SPW 1.20 原生透传模式下处理宿主原生 PlaybackService.updateImageBitmap 回调：
-                            // 1) 若本插件已为当前曲目推送了相同的有效 Apple Music 封面，且该 monitorRef 仍存活（未 closed 且未 closeRequested），
-                            //    直接拦截宿主晚到的原生封面写入（避免底栏/播放页先闪回原图再二次推送触发无意义切歌动画），
-                            //    仅在后台静默恢复 SMTC 所需的 PlaybackService.imageBitmapOwner（不再重复调用 PlaybackMonitor.updateImageBitmap）。
-                            // 2) 若尚未推送过当前曲目的插件封面，或旧 monitorRef 已被释放/closeRequested，则立即安排重建推送。
+                            // 1) 若当前曲目命中可用本地 Apple Music 缓存封面且尚未完成对应推送（或旧 monitorRef 已失效），
+                            //    立即拦截本次宿主内嵌封面写入（call.setResult(Unit)），避免先闪出宿主原封面再二次刷新，
+                            //    并按当前 epoch 异步推送缓存封面（若解码/推送失败则记录失败指纹并回退宿主封面）。
+                            // 2) 若本插件已为当前曲目推送相同且存活的 Apple Music 封面，继续拦截迟到覆盖并仅同步 SMTC。
+                            // 3) 若无缓存映射、文件缺失/损坏或 sourceId 不匹配，完整放行宿主原生内嵌封面。
                             if (!hostSupportsMethodHookReturnOverride &&
                                 installed.get() && overrideEnabled.get()
                             ) {
                                 val track = currentTrack
-                                if (track != null && (sourceId.isNullOrBlank() || track.id.isBlank() || sourceId == track.id)) {
-                                    val coverFile = runCatching {
-                                        resolver.resolve(trackId = track.id, songPath = track.path)
-                                    }.getOrNull()
-                                    if (coverFile != null) {
-                                        val currentTrackId = SpwPlaybackAdapter.stableTrackIdentity(track)
-                                        val resolvedIdentity = resolveCoverIdentity(coverFile)
-                                        val alreadyPushedSameAlive = pushed != null &&
-                                            resolvedIdentity != null &&
-                                            pushed.trackIdentity == currentTrackId &&
-                                            pushed.coverIdentity.hasSameContent(resolvedIdentity) &&
-                                            isRefAliveForAcquire(pushedRef)
-                                        if (alreadyPushedSameAlive) {
-                                            call.setResult(Unit)
-                                            coverPushSkippedCount.incrementAndGet()
-                                            logger.debug(
-                                                "CoverPush",
-                                                "[CoverPush] event=HOST_UPDATE_CALLBACK trackIdentity=$currentTrackId " +
-                                                    "metadataFingerprint=${SpwPlaybackAdapter.metadataFingerprint(track)} " +
-                                                    "coverIdentity=${resolvedIdentity.shortLabel()} coverSource=HOST_LATE_ORIGINAL " +
-                                                    "bitmapIdentity=${pushed.bitmapIdentity} bitmapReused=true " +
-                                                    "pushReason=SUPPRESS_HOST_OVERWRITE pushSkipped=true " +
-                                                    "skipReason=ALREADY_PUSHED_SAME_COVER updateImageBitmapCalled=false",
-                                            )
-                                            scheduleSmtcOwnerRestoreOnly(
-                                                coverFile = coverFile,
-                                                expectedEpoch = playbackEpoch.get(),
-                                                expectedTrackId = track.id,
-                                                expectedTrackIdentity = currentTrackId,
-                                                expectedCoverIdentity = resolvedIdentity,
-                                            )
-                                            return
-                                        }
+                                val epoch = playbackEpoch.get()
+                                val decision = evaluateHostCoverUpdate(
+                                    sourceId = sourceId,
+                                    activeTrack = track,
+                                    epoch = epoch,
+                                    pushed = pushed,
+                                )
+                                when (decision.action) {
+                                    HostCoverDecisionAction.ALLOW_HOST -> {
+                                        logger.debug(
+                                            "CoverPush",
+                                            "[CoverPush] event=HOST_COVER_ALLOWED trackIdentity=${decision.trackIdentity} " +
+                                                "epoch=${decision.epoch} coverIdentity=<none> reason=${decision.reason} " +
+                                                "sourceId=${sourceId ?: "<none>"}",
+                                        )
+                                    }
+
+                                    HostCoverDecisionAction.FALLBACK_ALLOW_HOST -> {
+                                        logger.debug(
+                                            "CoverPush",
+                                            "[CoverPush] event=CACHE_COVER_FALLBACK trackIdentity=${decision.trackIdentity} " +
+                                                "epoch=${decision.epoch} coverIdentity=${decision.coverIdentity?.shortLabel() ?: "<none>"} " +
+                                                "reason=${decision.reason} sourceId=${sourceId ?: "<none>"}",
+                                        )
+                                    }
+
+                                    HostCoverDecisionAction.BLOCK_HOST_ALREADY_PUSHED -> {
+                                        call.setResult(Unit)
+                                        coverPushSkippedCount.incrementAndGet()
+                                        val resolvedIdentity = decision.coverIdentity!!
+                                        val coverFile = decision.coverFile!!
+                                        logger.debug(
+                                            "CoverPush",
+                                            "[CoverPush] event=CACHE_COVER_PUSH_SKIPPED trackIdentity=${decision.trackIdentity} " +
+                                                "epoch=${decision.epoch} metadataFingerprint=${SpwPlaybackAdapter.metadataFingerprint(track)} " +
+                                                "coverIdentity=${resolvedIdentity.shortLabel()} coverSource=HOST_LATE_ORIGINAL " +
+                                                "bitmapIdentity=${pushed?.bitmapIdentity ?: "<reused>"} bitmapReused=true " +
+                                                "pushReason=SUPPRESS_HOST_OVERWRITE pushSkipped=true " +
+                                                "skipReason=${decision.reason} updateImageBitmapCalled=false",
+                                        )
+                                        scheduleSmtcOwnerRestoreOnly(
+                                            coverFile = coverFile,
+                                            expectedEpoch = decision.epoch,
+                                            expectedTrackId = track?.id,
+                                            expectedTrackIdentity = decision.trackIdentity,
+                                            expectedCoverIdentity = resolvedIdentity,
+                                        )
+                                        return
+                                    }
+
+                                    HostCoverDecisionAction.BLOCK_HOST_AND_PUSH_CACHE -> {
+                                        call.setResult(Unit)
+                                        val resolvedIdentity = decision.coverIdentity!!
+                                        val coverFile = decision.coverFile!!
+                                        logger.debug(
+                                            "CoverPush",
+                                            "[CoverPush] event=HOST_COVER_BLOCKED_CACHE_HIT trackIdentity=${decision.trackIdentity} " +
+                                                "epoch=${decision.epoch} metadataFingerprint=${SpwPlaybackAdapter.metadataFingerprint(track)} " +
+                                                "coverIdentity=${resolvedIdentity.shortLabel()} coverSource=APPLE_MUSIC_CACHE " +
+                                                "reason=${decision.reason} sourceId=${sourceId ?: "<none>"}",
+                                        )
                                         schedulePlaybackCoverAndSmtcSync(
                                             coverFile = coverFile,
-                                            expectedEpoch = playbackEpoch.get(),
-                                            expectedTrackId = track.id,
-                                            pushReason = if (pushedRef != null && !isRefAliveForAcquire(pushedRef)) {
-                                                "REBUILD_CLOSED_MONITOR_REF"
-                                            } else {
-                                                "HOST_CALLBACK_FIRST_SYNC"
-                                            },
+                                            expectedEpoch = decision.epoch,
+                                            expectedTrackId = track?.id,
+                                            expectedTrackIdentity = decision.trackIdentity,
+                                            expectedCoverIdentity = resolvedIdentity,
+                                            pushReason = decision.reason,
                                         )
+                                        return
                                     }
                                 }
                             }
@@ -758,6 +803,7 @@ class SpwCoverDisplayAdapter(
         }
         clearLastPushedCover(closePreviousMonitorRef = false)
         coverHashCache.clear()
+        failedCoverIdentities.clear()
         inFlightListDecodes.clear()
         liveCoverRevision++
         requestHostCoverRefresh(pushReason = "COVER_CACHE_INVALIDATED", forcePush = true)
@@ -810,10 +856,11 @@ class SpwCoverDisplayAdapter(
     }
 
     internal fun resolveCoverIdentity(coverFile: Path): CoverIdentity? {
-        if (!Files.isRegularFile(coverFile)) return null
+        if (!isCacheFileUsable(coverFile)) return null
         val normalized = coverFile.toAbsolutePath().normalize().toString()
         val mtime = runCatching { Files.getLastModifiedTime(coverFile).toMillis() }.getOrDefault(0L)
         val size = runCatching { Files.size(coverFile) }.getOrDefault(0L)
+        if (size <= 0L) return null
         val hashKey = "$normalized|$mtime|$size"
         val sha256 = coverHashCache[hashKey] ?: run {
             val computed = runCatching { TrackIdentity.fileSha256Hex(coverFile) }.getOrDefault("")
@@ -830,6 +877,101 @@ class SpwCoverDisplayAdapter(
             lastModifiedMillis = mtime,
             fileSizeBytes = size,
             contentSha256 = sha256,
+        )
+    }
+
+    private fun isCacheFileUsable(coverFile: Path): Boolean =
+        runCatching {
+            Files.isRegularFile(coverFile) &&
+                Files.isReadable(coverFile) &&
+                Files.size(coverFile) > 0L
+        }.getOrDefault(false)
+
+    private fun coverFailureKey(coverIdentity: CoverIdentity): String =
+        "${coverIdentity.normalizedPath}|${coverIdentity.lastModifiedMillis}|${coverIdentity.fileSizeBytes}"
+
+    internal fun markCoverDecodeFailed(coverIdentity: CoverIdentity) {
+        if (failedCoverIdentities.size >= MAX_FAILED_COVER_IDENTITIES) {
+            failedCoverIdentities.clear()
+        }
+        failedCoverIdentities.add(coverFailureKey(coverIdentity))
+    }
+
+    internal fun evaluateHostCoverUpdate(
+        sourceId: String?,
+        activeTrack: MediaItem?,
+        epoch: Long,
+        pushed: PushedCoverState? = lastPushedCover,
+    ): HostCoverDecision {
+        if (activeTrack == null) {
+            return HostCoverDecision(
+                action = HostCoverDecisionAction.ALLOW_HOST,
+                reason = "NO_ACTIVE_TRACK",
+                trackIdentity = "<none>",
+                epoch = epoch,
+            )
+        }
+        val trackIdentity = SpwPlaybackAdapter.stableTrackIdentity(activeTrack)
+        if (!sourceId.isNullOrBlank() && activeTrack.id.isNotBlank() && sourceId != activeTrack.id) {
+            return HostCoverDecision(
+                action = HostCoverDecisionAction.ALLOW_HOST,
+                reason = "SOURCE_ID_MISMATCH",
+                trackIdentity = trackIdentity,
+                epoch = epoch,
+            )
+        }
+        val coverFile = runCatching {
+            resolver.resolve(trackId = activeTrack.id, songPath = activeTrack.path)
+        }.getOrNull() ?: return HostCoverDecision(
+            action = HostCoverDecisionAction.ALLOW_HOST,
+            reason = "NO_CACHE_MAPPING",
+            trackIdentity = trackIdentity,
+            epoch = epoch,
+        )
+        val resolvedIdentity = resolveCoverIdentity(coverFile) ?: return HostCoverDecision(
+            action = HostCoverDecisionAction.FALLBACK_ALLOW_HOST,
+            reason = "CACHE_FILE_MISSING_OR_UNREADABLE",
+            trackIdentity = trackIdentity,
+            epoch = epoch,
+            coverFile = coverFile,
+        )
+        if (failedCoverIdentities.contains(coverFailureKey(resolvedIdentity))) {
+            return HostCoverDecision(
+                action = HostCoverDecisionAction.FALLBACK_ALLOW_HOST,
+                reason = "PREVIOUSLY_FAILED_DECODE",
+                trackIdentity = trackIdentity,
+                epoch = epoch,
+                coverFile = coverFile,
+                coverIdentity = resolvedIdentity,
+            )
+        }
+        val pushedRef = pushed?.monitorRef
+        val alreadyPushedSameAlive = pushed != null &&
+            pushed.trackIdentity == trackIdentity &&
+            pushed.coverIdentity.hasSameContent(resolvedIdentity) &&
+            isRefAliveForAcquire(pushedRef)
+        if (alreadyPushedSameAlive) {
+            return HostCoverDecision(
+                action = HostCoverDecisionAction.BLOCK_HOST_ALREADY_PUSHED,
+                reason = "ALREADY_PUSHED_SAME_COVER",
+                trackIdentity = trackIdentity,
+                epoch = epoch,
+                coverFile = coverFile,
+                coverIdentity = resolvedIdentity,
+            )
+        }
+        val pushReason = if (pushedRef != null && !isRefAliveForAcquire(pushedRef)) {
+            "REBUILD_CLOSED_MONITOR_REF"
+        } else {
+            "HOST_CALLBACK_FIRST_SYNC"
+        }
+        return HostCoverDecision(
+            action = HostCoverDecisionAction.BLOCK_HOST_AND_PUSH_CACHE,
+            reason = pushReason,
+            trackIdentity = trackIdentity,
+            epoch = epoch,
+            coverFile = coverFile,
+            coverIdentity = resolvedIdentity,
         )
     }
 
@@ -934,8 +1076,8 @@ class SpwCoverDisplayAdapter(
                 val prevBitmapId = lastPushedCover?.bitmapIdentity ?: "<reused>"
                 logger.debug(
                     "CoverPush",
-                    "[CoverPush] event=COVER_PUSH trackIdentity=$trackIdentity metadataFingerprint=$metaFp " +
-                        "coverIdentity=${coverIdentity.shortLabel()} coverSource=APPLE_MUSIC_CACHE " +
+                    "[CoverPush] event=CACHE_COVER_PUSH_SKIPPED trackIdentity=$trackIdentity epoch=${playbackEpoch.get()} " +
+                        "metadataFingerprint=$metaFp coverIdentity=${coverIdentity.shortLabel()} coverSource=APPLE_MUSIC_CACHE " +
                         "bitmapIdentity=$prevBitmapId bitmapReused=true pushReason=$pushReason " +
                         "pushSkipped=true skipReason=SAME_TRACK_AND_SAME_COVER updateImageBitmapCalled=false",
                 )
@@ -996,8 +1138,8 @@ class SpwCoverDisplayAdapter(
                 }
                 logger.debug(
                     "CoverPush",
-                    "[CoverPush] event=COVER_PUSH trackIdentity=$trackIdentity metadataFingerprint=$metaFp " +
-                        "coverIdentity=${coverIdentity.shortLabel()} coverSource=APPLE_MUSIC_CACHE " +
+                    "[CoverPush] event=CACHE_COVER_PUSH trackIdentity=$trackIdentity epoch=${playbackEpoch.get()} " +
+                        "metadataFingerprint=$metaFp coverIdentity=${coverIdentity.shortLabel()} coverSource=APPLE_MUSIC_CACHE " +
                         "bitmapIdentity=$bitmapIdentity bitmapReused=false pushReason=$pushReason " +
                         "pushSkipped=false skipReason=NONE serviceSynced=$serviceUpdated updateImageBitmapCalled=true",
                 )
@@ -1012,21 +1154,73 @@ class SpwCoverDisplayAdapter(
         coverFile: Path,
         expectedEpoch: Long,
         expectedTrackId: String?,
+        expectedTrackIdentity: String,
+        expectedCoverIdentity: CoverIdentity,
         pushReason: String,
     ) {
         runCatching {
             smtcSyncExecutor.execute {
-                if (!installed.get() || !overrideEnabled.get()) return@execute
-                if (playbackEpoch.get() != expectedEpoch) return@execute
-                val active = currentTrack
-                if (!expectedTrackId.isNullOrBlank() && active != null &&
-                    active.id.isNotBlank() && active.id != expectedTrackId
-                ) {
-                    return@execute
-                }
-                pushCoverToPlaybackMonitor(coverFile, pushReason = pushReason, forcePush = false)
+                executeScheduledCacheCoverPush(
+                    coverFile = coverFile,
+                    expectedEpoch = expectedEpoch,
+                    expectedTrackId = expectedTrackId,
+                    expectedTrackIdentity = expectedTrackIdentity,
+                    expectedCoverIdentity = expectedCoverIdentity,
+                    pushReason = pushReason,
+                    requireInstalled = true,
+                )
             }
         }
+    }
+
+    internal fun executeScheduledCacheCoverPush(
+        coverFile: Path,
+        expectedEpoch: Long,
+        expectedTrackId: String?,
+        expectedTrackIdentity: String,
+        expectedCoverIdentity: CoverIdentity,
+        pushReason: String,
+        requireInstalled: Boolean = false,
+        pushAction: () -> Boolean = {
+            pushCoverToPlaybackMonitor(coverFile, pushReason = pushReason, forcePush = false)
+        },
+        fallbackAction: () -> Unit = { refreshHostCurrentCover() },
+    ): Boolean {
+        if ((requireInstalled && !installed.get()) || !overrideEnabled.get()) return false
+        val currentEpoch = playbackEpoch.get()
+        if (currentEpoch != expectedEpoch) {
+            logger.debug(
+                "CoverPush",
+                "[CoverPush] event=STALE_EPOCH_IGNORED trackIdentity=$expectedTrackIdentity " +
+                    "expectedEpoch=$expectedEpoch currentEpoch=$currentEpoch " +
+                    "coverIdentity=${expectedCoverIdentity.shortLabel()} reason=$pushReason",
+            )
+            return false
+        }
+        val active = currentTrack
+        if (!expectedTrackId.isNullOrBlank() && active != null &&
+            active.id.isNotBlank() && active.id != expectedTrackId
+        ) {
+            logger.debug(
+                "CoverPush",
+                "[CoverPush] event=STALE_EPOCH_IGNORED trackIdentity=$expectedTrackIdentity " +
+                    "expectedEpoch=$expectedEpoch currentEpoch=$currentEpoch " +
+                    "coverIdentity=${expectedCoverIdentity.shortLabel()} reason=TRACK_ID_CHANGED",
+            )
+            return false
+        }
+        val pushedOk = runCatching { pushAction() }.getOrDefault(false)
+        if (!pushedOk && playbackEpoch.get() == expectedEpoch) {
+            markCoverDecodeFailed(expectedCoverIdentity)
+            logger.debug(
+                "CoverPush",
+                "[CoverPush] event=CACHE_COVER_FALLBACK trackIdentity=$expectedTrackIdentity " +
+                    "epoch=$expectedEpoch coverIdentity=${expectedCoverIdentity.shortLabel()} " +
+                    "reason=CACHE_PUSH_FAILED",
+            )
+            runCatching { fallbackAction() }
+        }
+        return pushedOk
     }
 
     /**
@@ -1044,7 +1238,16 @@ class SpwCoverDisplayAdapter(
         runCatching {
             smtcSyncExecutor.execute {
                 if (!installed.get() || !overrideEnabled.get()) return@execute
-                if (playbackEpoch.get() != expectedEpoch) return@execute
+                val currentEpoch = playbackEpoch.get()
+                if (currentEpoch != expectedEpoch) {
+                    logger.debug(
+                        "CoverPush",
+                        "[CoverPush] event=STALE_EPOCH_IGNORED trackIdentity=$expectedTrackIdentity " +
+                            "expectedEpoch=$expectedEpoch currentEpoch=$currentEpoch " +
+                            "coverIdentity=${expectedCoverIdentity.shortLabel()} reason=SMTC_RESTORE_STALE",
+                    )
+                    return@execute
+                }
                 val active = currentTrack
                 if (SpwPlaybackAdapter.stableTrackIdentity(active) != expectedTrackIdentity) return@execute
                 val pushed = lastPushedCover ?: return@execute
@@ -1550,6 +1753,7 @@ class SpwCoverDisplayAdapter(
         }
         clearLastPushedCover(closePreviousMonitorRef = true)
         coverHashCache.clear()
+        failedCoverIdentities.clear()
         inFlightListDecodes.clear()
         currentTrack = null
         bumpLiveCoverRevisionOnUiThread()
@@ -1612,6 +1816,7 @@ class SpwCoverDisplayAdapter(
         private const val MAX_LIST_THUMBNAIL_CACHE = 256
         private const val MAX_CONCURRENT_LIST_DECODES = 2
         private const val MAX_COVER_HASH_CACHE = 64
+        private const val MAX_FAILED_COVER_IDENTITIES = 64
 
         internal const val DEFAULT_MASK_MODIFIER = 1 shl 3       // param index 3 -> 8
         internal const val DEFAULT_MASK_CONTENT_SCALE = 1 shl 4  // param index 4 -> 16

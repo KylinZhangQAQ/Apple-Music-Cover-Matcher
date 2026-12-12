@@ -229,4 +229,183 @@ class CoverPushDeduplicationTest {
             displayAdapter.close()
         }
     }
+
+    @Test
+    fun `host cover update blocks embedded cover on cache hit, allows on miss, and falls back safely on missing or corrupt cache`() {
+        val root = tempFolder.newFolder("host-cover-interception").toPath()
+        val logger = PluginLogger(root.resolve("logs"))
+        val validCover = root.resolve("valid_cover.png")
+        val emptyCover = root.resolve("empty_cover.png")
+        val corruptCover = root.resolve("corrupt_cover.jpg")
+        val missingCover = root.resolve("missing_cover.jpg")
+        Files.write(validCover, createPngBytes(Color.GREEN))
+        Files.write(emptyCover, ByteArray(0))
+        Files.write(corruptCover, "not-a-valid-image".toByteArray())
+
+        val mapping = mutableMapOf<String, java.nio.file.Path>(
+            "track-cached" to validCover,
+            "track-empty" to emptyCover,
+            "track-corrupt" to corruptCover,
+            "track-missing" to missingCover,
+        )
+        val displayAdapter = SpwCoverDisplayAdapter(
+            spwVersion = "1.20.0",
+            cacheDir = root.resolve("cache"),
+            logger = logger,
+            resolver = SpwCoverDisplayAdapter.CoverPathResolver { trackId, _ -> mapping[trackId] },
+        )
+
+        fun mediaItem(id: String, title: String): PlaybackExtensionPoint.MediaItem =
+            PlaybackExtensionPoint.MediaItem(
+                title = title,
+                artist = "Sample Artist",
+                album = "Sample Album",
+                albumArtist = "Sample Artist",
+                path = "D:\\Music\\$title.flac",
+                id = id,
+                duration = 210_000L,
+            )
+
+        try {
+            val cachedTrack = mediaItem("track-cached", "Cached Song")
+            val uncachedTrack = mediaItem("track-uncached", "未匹配歌曲")
+            val missingTrack = mediaItem("track-missing", "缺失缓存")
+            val emptyTrack = mediaItem("track-empty", "空文件缓存")
+            val corruptTrack = mediaItem("track-corrupt", "损坏缓存")
+
+            // 1. 命中有效本地缓存且尚未推送 -> 拦截宿主内嵌封面，调度单次缓存封面推送
+            val hitDecision = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = cachedTrack.id,
+                activeTrack = cachedTrack,
+                epoch = 10L,
+                pushed = null,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.BLOCK_HOST_AND_PUSH_CACHE, hitDecision.action)
+            assertEquals("HOST_CALLBACK_FIRST_SYNC", hitDecision.reason)
+            assertEquals(validCover, hitDecision.coverFile)
+            assertNotNull(hitDecision.coverIdentity)
+
+            // 2. 已推送相同且存活的缓存封面 -> 拦截宿主迟到覆盖，跳过重复推送
+            val aliveRef = FakeRef(closed = false)
+            displayAdapter.recordPushedCoverForTest(hitDecision.trackIdentity, hitDecision.coverIdentity!!, aliveRef)
+            val alreadyPushedDecision = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = cachedTrack.id,
+                activeTrack = cachedTrack,
+                epoch = 10L,
+            )
+            assertEquals(
+                SpwCoverDisplayAdapter.HostCoverDecisionAction.BLOCK_HOST_ALREADY_PUSHED,
+                alreadyPushedDecision.action,
+            )
+            assertEquals("ALREADY_PUSHED_SAME_COVER", alreadyPushedDecision.reason)
+
+            // 3. 旧 monitorRef 被标记 closeRequested -> 拦截宿主并触发重建推送
+            aliveRef.requestClose()
+            val rebuildDecision = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = cachedTrack.id,
+                activeTrack = cachedTrack,
+                epoch = 10L,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.BLOCK_HOST_AND_PUSH_CACHE, rebuildDecision.action)
+            assertEquals("REBUILD_CLOSED_MONITOR_REF", rebuildDecision.reason)
+
+            // 4. 无缓存映射的歌曲 -> 放行宿主原生内嵌封面
+            val missDecision = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = uncachedTrack.id,
+                activeTrack = uncachedTrack,
+                epoch = 11L,
+                pushed = null,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.ALLOW_HOST, missDecision.action)
+            assertEquals("NO_CACHE_MAPPING", missDecision.reason)
+
+            // 5. sourceId 与当前曲目不一致 -> 放行宿主
+            val mismatchDecision = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = "other-track-id",
+                activeTrack = cachedTrack,
+                epoch = 10L,
+                pushed = null,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.ALLOW_HOST, mismatchDecision.action)
+            assertEquals("SOURCE_ID_MISMATCH", mismatchDecision.reason)
+
+            // 6. 缓存文件不存在或 0 字节 -> 回退放行宿主封面，绝不产生空白封面
+            val missingDecision = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = missingTrack.id,
+                activeTrack = missingTrack,
+                epoch = 12L,
+                pushed = null,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.FALLBACK_ALLOW_HOST, missingDecision.action)
+            assertEquals("CACHE_FILE_MISSING_OR_UNREADABLE", missingDecision.reason)
+
+            val emptyDecision = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = emptyTrack.id,
+                activeTrack = emptyTrack,
+                epoch = 13L,
+                pushed = null,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.FALLBACK_ALLOW_HOST, emptyDecision.action)
+            assertEquals("CACHE_FILE_MISSING_OR_UNREADABLE", emptyDecision.reason)
+
+            // 7. 损坏缓存文件首次拦截后推送失败 -> 记录失败指纹并触发回退刷新，后续放行宿主封面无死循环
+            val corruptEpoch = displayAdapter.onTrackChanged(corruptTrack)
+            val corruptFirst = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = corruptTrack.id,
+                activeTrack = corruptTrack,
+                epoch = corruptEpoch,
+                pushed = null,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.BLOCK_HOST_AND_PUSH_CACHE, corruptFirst.action)
+            val corruptIdentity = requireNotNull(corruptFirst.coverIdentity)
+            val fallbackCount = AtomicInteger(0)
+            val pushResult = displayAdapter.executeScheduledCacheCoverPush(
+                coverFile = corruptCover,
+                expectedEpoch = corruptEpoch,
+                expectedTrackId = corruptTrack.id,
+                expectedTrackIdentity = corruptFirst.trackIdentity,
+                expectedCoverIdentity = corruptIdentity,
+                pushReason = corruptFirst.reason,
+                requireInstalled = false,
+                pushAction = { false },
+                fallbackAction = { fallbackCount.incrementAndGet() },
+            )
+            assertFalse(pushResult)
+            assertEquals(1, fallbackCount.get())
+
+            val corruptSecond = displayAdapter.evaluateHostCoverUpdate(
+                sourceId = corruptTrack.id,
+                activeTrack = corruptTrack,
+                epoch = corruptEpoch,
+                pushed = null,
+            )
+            assertEquals(SpwCoverDisplayAdapter.HostCoverDecisionAction.FALLBACK_ALLOW_HOST, corruptSecond.action)
+            assertEquals("PREVIOUSLY_FAILED_DECODE", corruptSecond.reason)
+
+            // 8. 快速切歌后旧 epoch 异步任务 -> 直接忽略（STALE_EPOCH_IGNORED），不推送旧封面也不触发回退
+            val nextEpoch = displayAdapter.onTrackChanged(cachedTrack)
+            assertTrue(nextEpoch > corruptEpoch)
+            val stalePushCalls = AtomicInteger(0)
+            val staleFallbackCalls = AtomicInteger(0)
+            val staleOk = displayAdapter.executeScheduledCacheCoverPush(
+                coverFile = validCover,
+                expectedEpoch = corruptEpoch,
+                expectedTrackId = corruptTrack.id,
+                expectedTrackIdentity = corruptFirst.trackIdentity,
+                expectedCoverIdentity = corruptIdentity,
+                pushReason = "HOST_CALLBACK_FIRST_SYNC",
+                requireInstalled = false,
+                pushAction = {
+                    stalePushCalls.incrementAndGet()
+                    true
+                },
+                fallbackAction = { staleFallbackCalls.incrementAndGet() },
+            )
+            assertFalse(staleOk)
+            assertEquals(0, stalePushCalls.get())
+            assertEquals(0, staleFallbackCalls.get())
+        } finally {
+            displayAdapter.close()
+        }
+    }
 }
