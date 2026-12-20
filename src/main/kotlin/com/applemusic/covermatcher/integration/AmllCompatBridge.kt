@@ -516,17 +516,34 @@ class AmllCompatBridge(
 
             var reloadScheduled = false
             // 若 AMLL 已挂载到本插件占位的 pending Future，完成该 Future 已直接触发 AMLL 原生 applyCover 与背景渐变动画；
-            // 仅当未走原生 pending 通道（或需要强制刷新/还原）且 selectedMedia 已对齐目标曲目时，再主动调度 applyCover / select。
+            // 否则在 selectedMedia 已对齐目标曲目时，主动同步 AMLL 展示层与缓存：
+            // - 命中替换封面（含 cover-cache-invalidated「获取封面」/「去除单曲回退专辑」）：立即 applyCover 刷新大图，
+            //   并在 AMLL 1.3.x（NativeHandle 缓存）下同步调用 covers.load(trackId, refresh=true) 刷新原生缓存；
+            // - 无替换封面（如「去除封面」回退原始内嵌封面或关闭兼容模式）：在 AMLL 1.3.x 下调用 covers.load(trackId, true)
+            //   绕过原生缓存重读宿主原图并 applyCover，在旧版 AMLL 1.1.x 下回退 select(media, true)。
             val shouldReloadSelected = selectedMedia != null && selectedMediaMatchesTarget && (
-                (injectedColors && !deliveredViaNativePending && (!presState.hasArtwork || presState.loading || !isSettlePass)) ||
+                (injectedColors && !deliveredViaNativePending && (!presState.hasArtwork || presState.loading || !isSettlePass || clearAllCache)) ||
                     evictedCount > 0 ||
                     !injectCover ||
                     clearAllCache
                 )
             if (shouldReloadSelected) {
-                reloadScheduled = if (injectedColors && resolvedColorsForApply != null && effectiveTrackId != null && !clearAllCache) {
-                    scheduleAmllCoverApply(runtime, runtimeClass, selectedMedia, effectiveTrackId, resolvedColorsForApply)
-                        || scheduleAmllSelectReload(runtime, runtimeClass, selectedMedia)
+                reloadScheduled = if (injectedColors && resolvedColorsForApply != null && effectiveTrackId != null) {
+                    val applied = scheduleAmllCoverApply(runtime, runtimeClass, selectedMedia, effectiveTrackId, resolvedColorsForApply)
+                    if (clearAllCache && coversReader != null) {
+                        // 同步刷新 AMLL 1.3.x 原生 NativeHandle 缓存，确保后续切歌回到本曲也命中最新封面
+                        triggerAmllNativeCacheRefreshOnly(coversReader, effectiveTrackId)
+                    }
+                    applied || scheduleAmllSelectReload(runtime, runtimeClass, selectedMedia)
+                } else if (coversReader != null && effectiveTrackId != null && findCoverLoadRefreshMethod(coversReader) != null) {
+                    scheduleAmllNativeCoverRefreshAndApply(
+                        runtime = runtime,
+                        runtimeClass = runtimeClass,
+                        coversReader = coversReader,
+                        mediaItem = selectedMedia,
+                        trackId = effectiveTrackId,
+                        expectedGeneration = expectedGeneration,
+                    )
                 } else {
                     scheduleAmllSelectReload(runtime, runtimeClass, selectedMedia)
                 }
@@ -692,10 +709,10 @@ class AmllCompatBridge(
         runtimeClass: Class<*>,
         mediaItem: Any,
         artworkKey: String,
-        colors: Any,
+        colors: Any?,
     ): Boolean {
         val trackKey = readFieldValue(runtime, runtimeClass, "key") as? String ?: return false
-        val applyMethod = findApplyCoverMethod(runtimeClass, mediaItem.javaClass, colors.javaClass) ?: return false
+        val applyMethod = findApplyCoverMethod(runtimeClass, mediaItem.javaClass, colors?.javaClass) ?: return false
         val enqueueMethod = findEnqueueMethod(runtimeClass)
         if (enqueueMethod != null) {
             val action: () -> Unit = {
@@ -715,7 +732,7 @@ class AmllCompatBridge(
     private fun findApplyCoverMethod(
         runtimeClass: Class<*>,
         mediaClass: Class<*>,
-        colorsClass: Class<*>,
+        colorsClass: Class<*>?,
     ): Method? {
         return runtimeClass.declaredMethods.firstOrNull { method ->
             method.name == "applyCover" &&
@@ -723,8 +740,66 @@ class AmllCompatBridge(
                 method.parameterTypes[0].isAssignableFrom(mediaClass) &&
                 method.parameterTypes[1] == String::class.java &&
                 method.parameterTypes[2] == String::class.java &&
-                method.parameterTypes[3].isAssignableFrom(colorsClass)
+                (colorsClass == null || method.parameterTypes[3].isAssignableFrom(colorsClass))
         }?.apply { trySetAccessible() }
+    }
+
+    private fun findCoverLoadRefreshMethod(coversReader: Any): Method? {
+        return coversReader.javaClass.declaredMethods.firstOrNull { method ->
+            method.name == "load" &&
+                method.parameterCount == 2 &&
+                method.parameterTypes[0] == String::class.java &&
+                method.parameterTypes[1] == Boolean::class.javaPrimitiveType
+        }?.apply { trySetAccessible() }
+    }
+
+    private fun triggerAmllNativeCacheRefreshOnly(coversReader: Any, trackId: String) {
+        val loadRefresh = findCoverLoadRefreshMethod(coversReader) ?: return
+        runCatching {
+            loadRefresh.invoke(coversReader, trackId, true)
+        }.onFailure { err ->
+            logger.debug(TAG, "AMLL 原生封面缓存刷新跳过: ${err.message}")
+        }
+    }
+
+    private fun scheduleAmllNativeCoverRefreshAndApply(
+        runtime: Any,
+        runtimeClass: Class<*>,
+        coversReader: Any,
+        mediaItem: Any,
+        trackId: String,
+        expectedGeneration: Long,
+    ): Boolean {
+        val loadRefresh = findCoverLoadRefreshMethod(coversReader) ?: return false
+        val future = runCatching {
+            loadRefresh.invoke(coversReader, trackId, true) as? CompletableFuture<*>
+        }.onFailure { err ->
+            logger.debug(TAG, "调用 AMLL CoverPaletteReader.load(trackId, true) 失败: ${err.message}")
+        }.getOrNull() ?: return false
+
+        future.whenComplete { refreshedColors, err ->
+            if (err != null) {
+                logger.debug(TAG, "AMLL 原生封面重读异常: ${err.message}")
+                return@whenComplete
+            }
+            if (syncGeneration.get() != expectedGeneration) return@whenComplete
+            runCatching {
+                val closedNow = readFieldValue(runtime, runtimeClass, "closed") as? Boolean ?: false
+                if (closedNow) return@runCatching
+                val currentMedia = readFieldValue(runtime, runtimeClass, "selectedMedia")
+                    ?: invokeNoArgMethod(runtime, runtimeClass, "currentMediaItem")
+                val currentId = extractMediaProp(currentMedia, "getId")?.takeIf(String::isNotBlank)
+                if (currentId != null && currentId != trackId) return@runCatching
+                val targetMedia = currentMedia ?: mediaItem
+                val applied = scheduleAmllCoverApply(runtime, runtimeClass, targetMedia, trackId, refreshedColors)
+                if (!applied) {
+                    scheduleAmllSelectReload(runtime, runtimeClass, targetMedia)
+                }
+            }.onFailure { applyErr ->
+                logger.debug(TAG, "AMLL 原生封面回写展示层异常: ${applyErr.message}")
+            }
+        }
+        return true
     }
 
     private fun scheduleAmllSelectReload(
@@ -733,19 +808,23 @@ class AmllCompatBridge(
         mediaItem: Any,
     ): Boolean {
         val selectMethod = findSelectMethod(runtimeClass, mediaItem.javaClass) ?: return false
+        val invokeSelect: () -> Unit = {
+            runCatching {
+                if (selectMethod.parameterCount == 3) {
+                    selectMethod.invoke(runtime, mediaItem, true, false)
+                } else {
+                    selectMethod.invoke(runtime, mediaItem, true)
+                }
+            }.onFailure { err ->
+                logger.debug(TAG, "AMLL 异步封面重载执行异常: ${err.message}")
+            }
+        }
         val enqueueMethod = findEnqueueMethod(runtimeClass)
         if (enqueueMethod != null) {
-            val action: () -> Unit = {
-                runCatching {
-                    selectMethod.invoke(runtime, mediaItem, true)
-                }.onFailure { err ->
-                    logger.debug(TAG, "AMLL 异步封面重载执行异常: ${err.message}")
-                }
-            }
-            enqueueMethod.invoke(runtime, action)
+            enqueueMethod.invoke(runtime, invokeSelect)
             return true
         }
-        selectMethod.invoke(runtime, mediaItem, true)
+        invokeSelect()
         return true
     }
 
@@ -805,11 +884,21 @@ class AmllCompatBridge(
     }
 
     private fun findSelectMethod(runtimeClass: Class<*>, mediaClass: Class<*>): Method? {
-        return runtimeClass.declaredMethods.firstOrNull { method ->
+        val twoArg = runtimeClass.declaredMethods.firstOrNull { method ->
             method.name == "select" &&
                 method.parameterCount == 2 &&
                 method.parameterTypes[0].isAssignableFrom(mediaClass) &&
                 method.parameterTypes[1] == Boolean::class.javaPrimitiveType
+        }
+        if (twoArg != null) {
+            return twoArg.apply { trySetAccessible() }
+        }
+        return runtimeClass.declaredMethods.firstOrNull { method ->
+            method.name == "select" &&
+                method.parameterCount == 3 &&
+                method.parameterTypes[0].isAssignableFrom(mediaClass) &&
+                method.parameterTypes[1] == Boolean::class.javaPrimitiveType &&
+                method.parameterTypes[2] == Boolean::class.javaPrimitiveType
         }?.apply { trySetAccessible() }
     }
 

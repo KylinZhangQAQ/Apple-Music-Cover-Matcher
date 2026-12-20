@@ -524,4 +524,162 @@ class AmllCompatModeTest {
             tempDir.toFile().deleteRecursively()
         }
     }
+
+    @Suppress("unused")
+    private class FakeAmll132CoverPaletteReader(
+        private val nativeCoverSupplier: (String) -> Any?,
+    ) {
+        // 模拟 AMLL 1.3.2 的 NativeHandle 非 Map 缓存结构
+        val cache: Any = Object()
+        val pending: MutableMap<String, Any?> = LinkedHashMap()
+        val loadRefreshCalls = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Boolean>>())
+        val pendingRefreshFutures = java.util.Collections.synchronizedMap(mutableMapOf<String, java.util.concurrent.CompletableFuture<Any?>>())
+        var deferRefreshFuture: Boolean = false
+
+        fun decode(bytes: ByteArray): Any = "amll132-decoded:${bytes.size}"
+
+        fun load(trackId: String, refresh: Boolean): java.util.concurrent.CompletableFuture<Any?> {
+            loadRefreshCalls += trackId to refresh
+            if (deferRefreshFuture) {
+                val future = java.util.concurrent.CompletableFuture<Any?>()
+                pendingRefreshFutures[trackId] = future
+                return future
+            }
+            return java.util.concurrent.CompletableFuture.completedFuture(nativeCoverSupplier(trackId))
+        }
+    }
+
+    @Suppress("unused")
+    private class FakeAmll132Runtime(
+        val covers: FakeAmll132CoverPaletteReader,
+        @Volatile var selectedMedia: Any?,
+        @Volatile var key: String = "track-key-1",
+        @Volatile var closed: Boolean = false,
+        val mutablePresentation: FakePresentationFlow = FakePresentationFlow(FakePresentation("initial-native", false)),
+    ) {
+        val applyCalls = java.util.Collections.synchronizedList(mutableListOf<Pair<String, Any?>>())
+        val select3ArgCalls = AtomicInteger(0)
+
+        fun getPresentation(): FakePresentationFlow = mutablePresentation
+
+        fun enqueue(action: () -> Unit) {
+            action.invoke()
+        }
+
+        fun applyCover(media: Any, trackKey: String, artworkKey: String, colors: Any?) {
+            applyCalls += artworkKey to colors
+            mutablePresentation.current = FakePresentation(artwork = colors, loading = false)
+        }
+
+        fun select(media: Any, reload: Boolean, metadataChanged: Boolean) {
+            select3ArgCalls.incrementAndGet()
+        }
+    }
+
+    @Test
+    fun amll132ApplyRemoveAndTrackSwitchImmediatelyUpdateBigArtworkWithoutReplay() {
+        val tempDir = Files.createTempDirectory("amll-132-refresh-")
+        try {
+            val logger = PluginLogger(tempDir.resolve("logs"))
+            val albumCover = tempDir.resolve("album_cover.jpg")
+            val singleCover = tempDir.resolve("single_cover.jpg")
+            ImageIO.write(BufferedImage(64, 64, BufferedImage.TYPE_INT_RGB), "jpg", albumCover.toFile())
+            val singleImg = BufferedImage(96, 96, BufferedImage.TYPE_INT_RGB).apply {
+                createGraphics().apply {
+                    color = Color.RED
+                    fillRect(0, 0, 96, 96)
+                    dispose()
+                }
+            }
+            ImageIO.write(singleImg, "jpg", singleCover.toFile())
+
+            var activeMapping: java.nio.file.Path? = null
+            val mediaA = FakeMediaItem("track-A", "D:/Music/A.flac")
+            val mediaB = FakeMediaItem("track-B", "D:/Music/B.flac")
+            val fakeCovers = FakeAmll132CoverPaletteReader { id -> "native-embedded:$id" }
+            val fakeRuntime = FakeAmll132Runtime(covers = fakeCovers, selectedMedia = mediaA)
+
+            val bridge = AmllCompatBridge(
+                logger = logger,
+                coverPathResolver = { id, _ -> if (id == "track-A") activeMapping else null },
+                runtimeResolver = { fakeRuntime },
+                rebuiltPlayerActiveProbe = { true },
+                asyncDispatch = false,
+            )
+
+            bridge.enable(currentTrackId = "track-A", currentTrackPath = "D:/Music/A.flac", overrideActive = true)
+
+            // 1. AMLL 1.3.2 开启：获取单曲独立封面 -> 立即通过 applyCover 更新大图并同步原生缓存
+            activeMapping = singleCover
+            bridge.onCoverStateChanged(
+                trackId = "track-A",
+                songPath = "D:/Music/A.flac",
+                clearAllCache = true,
+                overrideActive = true,
+                reason = "cover-cache-invalidated",
+            )
+            val singleArtwork = fakeRuntime.mutablePresentation.current.getArtwork() as? String
+            assertNotNull(singleArtwork)
+            assertTrue("获取封面后 AMLL 大图必须立即更新为新解码封面", singleArtwork!!.startsWith("amll132-decoded:"))
+            assertTrue("必须同步调用 load(trackId, true) 刷新原生缓存", fakeCovers.loadRefreshCalls.any { it == ("track-A" to true) })
+
+            // 2. 去除单曲封面（存在专辑默认封面）-> 立即回退为专辑默认封面
+            activeMapping = albumCover
+            bridge.onCoverStateChanged(
+                trackId = "track-A",
+                songPath = "D:/Music/A.flac",
+                clearAllCache = true,
+                overrideActive = true,
+                reason = "cover-cache-invalidated",
+            )
+            val albumArtwork = fakeRuntime.mutablePresentation.current.getArtwork() as? String
+            assertNotNull(albumArtwork)
+            assertTrue(albumArtwork!!.startsWith("amll132-decoded:"))
+            assertTrue("去除单曲封面后应替换为专辑默认封面", albumArtwork != singleArtwork)
+
+            // 3. 去除专辑默认封面（无映射）-> 调用 load(trackId, true) 重读宿主原图并立即回退原始内嵌封面
+            activeMapping = null
+            bridge.onCoverStateChanged(
+                trackId = "track-A",
+                songPath = "D:/Music/A.flac",
+                clearAllCache = true,
+                overrideActive = true,
+                reason = "cover-cache-invalidated",
+            )
+            assertEquals("native-embedded:track-A", fakeRuntime.mutablePresentation.current.getArtwork())
+
+            // 4. 获取/回退过程中快速切歌至 track-B -> 旧曲迟到 Future 不得覆盖当前 track-B 大图
+            fakeCovers.deferRefreshFuture = true
+            bridge.onCoverStateChanged(
+                trackId = "track-A",
+                songPath = "D:/Music/A.flac",
+                clearAllCache = true,
+                overrideActive = true,
+                reason = "cover-cache-invalidated",
+            )
+            val staleFutureA = fakeCovers.pendingRefreshFutures["track-A"]
+            assertNotNull(staleFutureA)
+
+            // 切歌到 track-B 并设定 track-B 的展示封面
+            fakeRuntime.selectedMedia = mediaB
+            fakeRuntime.key = "track-key-2"
+            fakeRuntime.mutablePresentation.current = FakePresentation("track-B-current-cover", false)
+            fakeCovers.deferRefreshFuture = false
+            bridge.onCoverStateChanged(
+                trackId = "track-B",
+                songPath = "D:/Music/B.flac",
+                clearAllCache = false,
+                overrideActive = true,
+                reason = "track-changed",
+            )
+
+            // 此时旧曲 track-A 的异步回退结果迟到完成，必须被代际校验丢弃
+            staleFutureA!!.complete("stale-cover-from-track-A")
+            assertEquals("track-B-current-cover", fakeRuntime.mutablePresentation.current.getArtwork())
+
+            bridge.close()
+        } finally {
+            tempDir.toFile().deleteRecursively()
+        }
+    }
 }
