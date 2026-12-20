@@ -47,8 +47,8 @@ import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import java.awt.GraphicsEnvironment
 
-private const val SALT_PLAYER_PLUGINS_TOPIC_URL = "https://github.com/topics/salt-player-plugins"
-private const val PROJECT_GITHUB_URL = "https://github.com/KylinZhangQAQ/demo"
+internal const val SALT_PLAYER_PLUGINS_TOPIC_URL = "https://github.com/topics/salt-player-plugins"
+internal const val PROJECT_GITHUB_URL = "https://github.com/KylinZhangQAQ/Apple-Music-Cover-Matcher"
 
 /**
  * 页面五：设置、缓存治理与宿主兼容性诊断页。

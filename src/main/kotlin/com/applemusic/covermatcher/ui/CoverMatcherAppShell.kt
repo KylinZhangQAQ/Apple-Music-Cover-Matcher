@@ -20,9 +20,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.awt.ComposePanel
@@ -40,7 +43,9 @@ import com.applemusic.covermatcher.ui.pages.ManualMatchPage
 import com.applemusic.covermatcher.ui.pages.SettingsPage
 import com.applemusic.covermatcher.ui.theme.AppPalette
 import com.applemusic.covermatcher.ui.theme.CoverMatcherTheme
+import com.applemusic.covermatcher.ui.theme.SystemThemeMonitor
 import com.applemusic.covermatcher.ui.theme.ThemePreference
+import com.applemusic.covermatcher.ui.theme.resolveIsDarkTheme
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import java.awt.BasicStroke
@@ -60,19 +65,26 @@ import javax.swing.WindowConstants
 @Composable
 fun CoverMatcherAppShell(
     viewModel: CoverMatcherViewModel,
-    hostDarkThemeSupplier: () -> Boolean = { true },
+    systemThemeMonitor: SystemThemeMonitor = SystemThemeMonitor(logger = viewModel.logger),
 ) {
     val activePage by viewModel.currentPage.collectAsState()
     val previewSession by viewModel.previewState.collectAsState()
     val banner by viewModel.bannerMessage.collectAsState()
     val themePref by viewModel.themePreference.collectAsState()
     val settings by viewModel.settingsStore.state.collectAsState()
+    val systemIsDark by systemThemeMonitor.isSystemDark.collectAsState()
 
-    val isDark = when (themePref) {
-        ThemePreference.DARK -> true
-        ThemePreference.LIGHT -> false
-        ThemePreference.FOLLOW_HOST -> hostDarkThemeSupplier()
+    LaunchedEffect(themePref, systemThemeMonitor) {
+        if (themePref == ThemePreference.FOLLOW_SYSTEM) {
+            systemThemeMonitor.refreshNow()
+            while (isActive) {
+                delay(1_500L)
+                systemThemeMonitor.refreshNow()
+            }
+        }
     }
+
+    val isDark = resolveIsDarkTheme(themePref, systemIsDark)
 
     CoverMatcherTheme(
         isDarkTheme = isDark,
@@ -222,7 +234,7 @@ fun CoverMatcherAppShell(
  */
 class CoverWorkspaceWindowManager(
     private val viewModel: CoverMatcherViewModel,
-    private val hostDarkThemeSupplier: () -> Boolean = { true },
+    private val systemThemeMonitor: SystemThemeMonitor = SystemThemeMonitor(logger = viewModel.logger),
 ) : AutoCloseable {
 
     private var frame: JFrame? = null
@@ -230,6 +242,7 @@ class CoverWorkspaceWindowManager(
 
     fun open(targetPage: WorkspacePage? = null) {
         targetPage?.let { viewModel.selectPage(it) }
+        systemThemeMonitor.refreshNow()
         if (viewModel.libraryAdapter.libraryTracks.value.isEmpty()) {
             viewModel.refreshLibrary()
         }
@@ -237,6 +250,7 @@ class CoverWorkspaceWindowManager(
             if (closed) return@runOnEdt
             val existing = frame
             if (existing != null && existing.isDisplayable) {
+                systemThemeMonitor.refreshNow()
                 applyWindowIcons(existing)
                 existing.isVisible = true
                 val restoredState = restoreFromIconifiedState(existing.extendedState)
@@ -254,7 +268,7 @@ class CoverWorkspaceWindowManager(
                 setContent {
                     CoverMatcherAppShell(
                         viewModel = viewModel,
-                        hostDarkThemeSupplier = hostDarkThemeSupplier,
+                        systemThemeMonitor = systemThemeMonitor,
                     )
                 }
             }
@@ -270,6 +284,11 @@ class CoverWorkspaceWindowManager(
                 addWindowListener(object : WindowAdapter() {
                     override fun windowOpened(e: WindowEvent?) {
                         applyWindowIcons(this@apply)
+                        systemThemeMonitor.refreshNow()
+                    }
+
+                    override fun windowActivated(e: WindowEvent?) {
+                        systemThemeMonitor.refreshNow()
                     }
 
                     override fun windowClosing(e: WindowEvent?) {

@@ -9,13 +9,130 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Density
+import com.applemusic.covermatcher.diagnostics.PluginLogger
 import com.moriafly.salt.ui.SaltConfigs
 import com.moriafly.salt.ui.SaltTheme
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
-enum class ThemePreference(val label: String) {
-    FOLLOW_HOST("跟随宿主"),
-    DARK("深色模式"),
-    LIGHT("浅色模式"),
+enum class ThemePreference(val configValue: String, val label: String) {
+    FOLLOW_SYSTEM("FOLLOW_SYSTEM", "跟随系统"),
+    DARK("DARK", "深色模式"),
+    LIGHT("LIGHT", "浅色模式"),
+    ;
+
+    companion object {
+        fun fromConfigValue(raw: String?): ThemePreference =
+            when (raw?.trim()?.uppercase()) {
+                "FOLLOW_SYSTEM", "FOLLOW_HOST", "SYSTEM" -> FOLLOW_SYSTEM
+                "LIGHT" -> LIGHT
+                "DARK" -> DARK
+                else -> FOLLOW_SYSTEM
+            }
+    }
+}
+
+fun resolveIsDarkTheme(preference: ThemePreference, systemIsDark: Boolean): Boolean =
+    when (preference) {
+        ThemePreference.DARK -> true
+        ThemePreference.LIGHT -> false
+        ThemePreference.FOLLOW_SYSTEM -> systemIsDark
+    }
+
+fun interface SystemThemeDetector {
+    /**
+     * 检测当前操作系统是否处于深色应用外观模式；检测失败时返回 null。
+     */
+    fun detectSystemDarkTheme(): Boolean?
+}
+
+/**
+ * Windows 系统浅色/深色应用外观检测器（零第三方依赖）：
+ * 1. 优先复用 Compose Desktop / Skiko 原生 Win32 接口（直接读取 HKCU\...\Personalize\AppsUseLightTheme，无子进程开销）；
+ * 2. 若 Skiko 接口不可用，在 Windows 下回退通过 `reg query` 读取 AppsUseLightTheme（带超时保护）；
+ * 3. 检测异常时返回 null，由上层安全回退默认主题并记录诊断日志。
+ */
+object WindowsSystemThemeDetector : SystemThemeDetector {
+
+    private val APPS_USE_LIGHT_THEME_REGEX = Regex("""AppsUseLightTheme\s+REG_DWORD\s+0x([0-9a-fA-F]+)""")
+
+    override fun detectSystemDarkTheme(): Boolean? {
+        detectViaSkiko()?.let { return it }
+        return detectViaWindowsRegistry()
+    }
+
+    private fun detectViaSkiko(): Boolean? =
+        runCatching {
+            val ktClass = Class.forName("org.jetbrains.skiko.SystemTheme_awtKt")
+            val method = ktClass.getMethod("getCurrentSystemTheme")
+            val theme = method.invoke(null)?.toString()?.uppercase() ?: return null
+            when (theme) {
+                "DARK" -> true
+                "LIGHT" -> false
+                else -> null
+            }
+        }.getOrNull()
+
+    private fun detectViaWindowsRegistry(): Boolean? {
+        val osName = System.getProperty("os.name").orEmpty()
+        if (!osName.contains("Windows", ignoreCase = true)) return null
+        return runCatching {
+            val process = ProcessBuilder(
+                "reg",
+                "query",
+                """HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize""",
+                "/v",
+                "AppsUseLightTheme",
+            ).redirectErrorStream(true).start()
+            val finished = process.waitFor(1500L, TimeUnit.MILLISECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                return null
+            }
+            if (process.exitValue() != 0) return null
+            val output = process.inputStream.bufferedReader().use { it.readText() }
+            parseAppsUseLightThemeOutput(output)
+        }.getOrNull()
+    }
+
+    internal fun parseAppsUseLightThemeOutput(output: String): Boolean? {
+        val match = APPS_USE_LIGHT_THEME_REGEX.find(output) ?: return null
+        val value = match.groupValues[1].toIntOrNull(16) ?: return null
+        return value == 0
+    }
+}
+
+class SystemThemeMonitor(
+    private val detector: SystemThemeDetector = WindowsSystemThemeDetector,
+    private val fallbackDark: Boolean = true,
+    private val logger: PluginLogger? = null,
+) {
+    private val failureLogged = AtomicBoolean(false)
+    private val mutableIsSystemDark = MutableStateFlow(probeSafely())
+    val isSystemDark: StateFlow<Boolean> = mutableIsSystemDark.asStateFlow()
+
+    fun refreshNow(): Boolean {
+        val next = probeSafely()
+        if (mutableIsSystemDark.value != next) {
+            mutableIsSystemDark.value = next
+        }
+        return next
+    }
+
+    private fun probeSafely(): Boolean {
+        val detected = runCatching { detector.detectSystemDarkTheme() }.getOrNull()
+        if (detected != null) {
+            failureLogged.set(false)
+            return detected
+        }
+        if (failureLogged.compareAndSet(false, true)) {
+            logger?.debug("Theme", "无法检测 Windows 系统主题，已安全回退默认深色外观 (fallbackDark=$fallbackDark)")
+        }
+        return fallbackDark
+    }
 }
 
 object AppPalette {

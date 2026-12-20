@@ -4,6 +4,7 @@ package com.applemusic.covermatcher.application
 
 import com.applemusic.covermatcher.domain.AppleStorefront
 import com.applemusic.covermatcher.domain.ArtworkQuality
+import com.applemusic.covermatcher.ui.theme.ThemePreference
 import com.xuncorp.spw.workshop.api.config.ConfigHelper
 import com.xuncorp.spw.workshop.api.config.ConfigManager
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +31,8 @@ data class PluginSettings(
     val appearanceFontFamily: String = "",
     /** 界面字体与整体 UI 缩放，范围 85–125（%）。 */
     val appearanceFontScale: Int = 100,
+    /** 工作台主题外观模式（FOLLOW_SYSTEM / DARK / LIGHT；兼容旧值 FOLLOW_HOST）。 */
+    val appearanceThemeMode: String = ThemePreference.FOLLOW_SYSTEM.configValue,
 )
 
 class PluginSettingsStore(
@@ -86,6 +89,9 @@ class PluginSettingsStore(
                 maxConcurrency = (rawConcurrency as? Number)?.toInt() ?: 2,
                 appearanceFontFamily = (helper.get("appearance.font_family", "") as? String).orEmpty(),
                 appearanceFontScale = (helper.get("appearance.font_scale", 100) as? Number)?.toInt() ?: 100,
+                appearanceThemeMode = ThemePreference.fromConfigValue(
+                    helper.get("appearance.theme_mode", ThemePreference.FOLLOW_SYSTEM.configValue) as? String,
+                ).configValue,
             ),
         )
     }
@@ -103,6 +109,7 @@ class PluginSettingsStore(
         helper.set("network.max_concurrency", settings.maxConcurrency)
         helper.set("appearance.font_family", settings.appearanceFontFamily)
         helper.set("appearance.font_scale", settings.appearanceFontScale)
+        helper.set("appearance.theme_mode", settings.appearanceThemeMode)
     }
 
     private fun sanitize(input: PluginSettings): PluginSettings {
@@ -114,6 +121,7 @@ class PluginSettingsStore(
             maxConcurrency = input.maxConcurrency.coerceIn(1, 5),
             appearanceFontFamily = input.appearanceFontFamily.trim().take(80),
             appearanceFontScale = input.appearanceFontScale.coerceIn(85, 125),
+            appearanceThemeMode = ThemePreference.fromConfigValue(input.appearanceThemeMode).configValue,
         )
     }
 

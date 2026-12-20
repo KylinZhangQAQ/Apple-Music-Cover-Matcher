@@ -125,7 +125,9 @@ class CoverMatcherViewModel(
         mutableAutoMatchFilter.value = filter
     }
 
-    private val mutableThemePref = MutableStateFlow(ThemePreference.DARK)
+    private val mutableThemePref = MutableStateFlow(
+        ThemePreference.fromConfigValue(settingsStore.state.value.appearanceThemeMode),
+    )
     val themePreference: StateFlow<ThemePreference> = mutableThemePref.asStateFlow()
 
     private val mutableManual = MutableStateFlow(ManualPageUiState())
@@ -149,6 +151,14 @@ class CoverMatcherViewModel(
 
     init {
         refreshCacheStats()
+        uiScope.launch {
+            settingsStore.state.collect { updated ->
+                val synced = ThemePreference.fromConfigValue(updated.appearanceThemeMode)
+                if (mutableThemePref.value != synced) {
+                    mutableThemePref.value = synced
+                }
+            }
+        }
     }
 
     fun selectPage(page: WorkspacePage) {
@@ -163,6 +173,7 @@ class CoverMatcherViewModel(
 
     fun setThemePreference(pref: ThemePreference) {
         mutableThemePref.value = pref
+        updateSettings { it.copy(appearanceThemeMode = pref.configValue) }
     }
 
     fun dismissBanner() {
