@@ -5,20 +5,23 @@
 
 package com.applemusic.covermatcher.integration
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.currentComposer
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.Path as ComposePath
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import com.applemusic.covermatcher.diagnostics.PluginLogger
 import com.applemusic.covermatcher.ui.WorkspacePage
-import com.moriafly.salt.ui.SaltTheme
-import com.moriafly.salt.ui.Text
 import com.xuncorp.spw.workshop.api.PluginPermission
 import com.xuncorp.spw.workshop.api.WorkshopApi
 import com.xuncorp.spw.workshop.api.hook.HookHandle
@@ -94,12 +97,13 @@ class SpwCaptionBarEntry(
     @Composable
     private fun CaptionBarButton(captionControl: Method) {
         val iconSlot: @Composable BoxScope.() -> Unit = {
-            Text(
-                text = "♫",
-                color = Color(0xFFFA2D48),
-                style = SaltTheme.textStyles.main.copy(fontSize = 15.sp, fontWeight = FontWeight.Bold),
-                modifier = Modifier.align(Alignment.Center).size(18.dp),
-            )
+            Canvas(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(CAPTION_ICON_CONTAINER_DP),
+            ) {
+                drawCaptionMusicNote(CAPTION_ICON_COLOR)
+            }
         }
         val onClick: () -> Unit = { onOpenWorkspace(WorkspacePage.HOME) }
         val composer = currentComposer
@@ -220,5 +224,101 @@ class SpwCaptionBarEntry(
         scanner.shutdownNow()
         runCatching { hookHandle?.unhook() }
         hookHandle = null
+    }
+
+    internal data class CaptionIconPixelMetrics(
+        val density: Float,
+        val containerPx: Float,
+        val glyphWidthPx: Float,
+        val glyphHeightPx: Float,
+        val centerX: Float,
+        val centerY: Float,
+    )
+
+    companion object {
+        internal val CAPTION_ICON_CONTAINER_DP: Dp = 18.dp
+        internal val CAPTION_ICON_COLOR: Color = Color(0xFFFA2D48)
+
+        // 归一化矢量几何参数（在 [0, 1] x [0, 1] 画布内精确居中：X=[0.125, 0.875], Y=[0.11, 0.89]）
+        private const val HEAD_W = 0.28f
+        private const val HEAD_H = 0.21f
+        private const val LEFT_HEAD_X = 0.125f
+        private const val LEFT_HEAD_Y = 0.68f
+        private const val RIGHT_HEAD_X = 0.585f
+        private const val RIGHT_HEAD_Y = 0.61f
+        private const val STEM_WIDTH = 0.10f
+        private const val LEFT_STEM_X = 0.365f
+        private const val RIGHT_STEM_X = 0.825f
+        private const val LEFT_TOP_Y = 0.20f
+        private const val RIGHT_TOP_Y = 0.11f
+        private const val LEFT_BOTTOM_Y = 0.77f
+        private const val RIGHT_BOTTOM_Y = 0.70f
+        private const val BEAM_THICKNESS = 0.13f
+
+        internal fun computePixelMetrics(density: Float): CaptionIconPixelMetrics {
+            val containerPx = CAPTION_ICON_CONTAINER_DP.value * density
+            val minX = LEFT_HEAD_X * containerPx
+            val maxX = (RIGHT_STEM_X + STEM_WIDTH * 0.5f) * containerPx
+            val minY = RIGHT_TOP_Y * containerPx
+            val maxY = (LEFT_HEAD_Y + HEAD_H) * containerPx
+            return CaptionIconPixelMetrics(
+                density = density,
+                containerPx = containerPx,
+                glyphWidthPx = maxX - minX,
+                glyphHeightPx = maxY - minY,
+                centerX = (minX + maxX) * 0.5f,
+                centerY = (minY + maxY) * 0.5f,
+            )
+        }
+
+        internal fun DrawScope.drawCaptionMusicNote(tint: Color) {
+            val s = minOf(size.width, size.height)
+            if (s <= 0f) return
+            val offsetX = (size.width - s) * 0.5f
+            val offsetY = (size.height - s) * 0.5f
+            val strokePx = s * STEM_WIDTH
+
+            // 双音符竖杆
+            drawLine(
+                color = tint,
+                start = Offset(offsetX + s * LEFT_STEM_X, offsetY + s * LEFT_TOP_Y),
+                end = Offset(offsetX + s * LEFT_STEM_X, offsetY + s * LEFT_BOTTOM_Y),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round,
+            )
+            drawLine(
+                color = tint,
+                start = Offset(offsetX + s * RIGHT_STEM_X, offsetY + s * RIGHT_TOP_Y),
+                end = Offset(offsetX + s * RIGHT_STEM_X, offsetY + s * RIGHT_BOTTOM_Y),
+                strokeWidth = strokePx,
+                cap = StrokeCap.Round,
+            )
+
+            // 顶部倾斜连接横梁
+            val halfStroke = strokePx * 0.5f
+            val beamLeftX = offsetX + s * LEFT_STEM_X - halfStroke
+            val beamRightX = offsetX + s * RIGHT_STEM_X + halfStroke
+            val beamThicknessPx = s * BEAM_THICKNESS
+            val beamPath = ComposePath().apply {
+                moveTo(beamLeftX, offsetY + s * LEFT_TOP_Y)
+                lineTo(beamRightX, offsetY + s * RIGHT_TOP_Y)
+                lineTo(beamRightX, offsetY + s * RIGHT_TOP_Y + beamThicknessPx)
+                lineTo(beamLeftX, offsetY + s * LEFT_TOP_Y + beamThicknessPx)
+                close()
+            }
+            drawPath(path = beamPath, color = tint)
+
+            // 左右椭圆符头
+            drawOval(
+                color = tint,
+                topLeft = Offset(offsetX + s * LEFT_HEAD_X, offsetY + s * LEFT_HEAD_Y),
+                size = Size(s * HEAD_W, s * HEAD_H),
+            )
+            drawOval(
+                color = tint,
+                topLeft = Offset(offsetX + s * RIGHT_HEAD_X, offsetY + s * RIGHT_HEAD_Y),
+                size = Size(s * HEAD_W, s * HEAD_H),
+            )
+        }
     }
 }

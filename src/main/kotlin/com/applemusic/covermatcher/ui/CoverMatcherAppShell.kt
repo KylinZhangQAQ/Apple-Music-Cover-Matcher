@@ -43,10 +43,17 @@ import com.applemusic.covermatcher.ui.theme.CoverMatcherTheme
 import com.applemusic.covermatcher.ui.theme.ThemePreference
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
+import java.awt.BasicStroke
 import java.awt.Dimension
 import java.awt.EventQueue
+import java.awt.Image
+import java.awt.RenderingHints
 import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
+import java.awt.geom.Ellipse2D
+import java.awt.geom.Path2D
+import java.awt.geom.RoundRectangle2D
+import java.awt.image.BufferedImage
 import javax.swing.JFrame
 import javax.swing.WindowConstants
 
@@ -230,12 +237,16 @@ class CoverWorkspaceWindowManager(
             if (closed) return@runOnEdt
             val existing = frame
             if (existing != null && existing.isDisplayable) {
+                applyWindowIcons(existing)
                 existing.isVisible = true
-                if (existing.extendedState and JFrame.ICONIFIED != 0) {
-                    existing.extendedState = existing.extendedState and JFrame.ICONIFIED.inv()
+                val restoredState = restoreFromIconifiedState(existing.extendedState)
+                if (restoredState != existing.extendedState) {
+                    existing.extendedState = restoredState
                 }
+                applyWindowIcons(existing)
                 existing.toFront()
                 existing.requestFocus()
+                schedulePostShowIconSync(existing)
                 return@runOnEdt
             }
 
@@ -250,12 +261,17 @@ class CoverWorkspaceWindowManager(
 
             val uiScale = (viewModel.settingsStore.state.value.appearanceFontScale.coerceIn(85, 125)) / 100.0
             val newFrame = JFrame("Apple Music Cover Matcher — Salt Player 独立封面管理").apply {
+                applyWindowIcons(this)
                 defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
                 minimumSize = Dimension((940 * uiScale).toInt(), (620 * uiScale).toInt())
                 size = Dimension((1160 * uiScale).toInt(), (760 * uiScale).toInt())
                 setLocationRelativeTo(null)
                 contentPane.add(composePanel)
                 addWindowListener(object : WindowAdapter() {
+                    override fun windowOpened(e: WindowEvent?) {
+                        applyWindowIcons(this@apply)
+                    }
+
                     override fun windowClosing(e: WindowEvent?) {
                         viewModel.closePreview()
                     }
@@ -263,6 +279,8 @@ class CoverWorkspaceWindowManager(
                 isVisible = true
             }
             frame = newFrame
+            applyWindowIcons(newFrame)
+            schedulePostShowIconSync(newFrame)
         }
     }
 
@@ -277,7 +295,108 @@ class CoverWorkspaceWindowManager(
         }
     }
 
+    private fun schedulePostShowIconSync(targetFrame: JFrame) {
+        EventQueue.invokeLater {
+            if (!closed && frame === targetFrame && targetFrame.isDisplayable) {
+                applyWindowIcons(targetFrame)
+            }
+        }
+    }
+
     private fun runOnEdt(block: () -> Unit) {
         if (EventQueue.isDispatchThread()) block() else EventQueue.invokeLater(block)
+    }
+
+    companion object {
+        private val WINDOW_ICON_SIZES = listOf(16, 20, 24, 32, 48, 64, 128, 256)
+        private val APPLE_CRIMSON_AWT = java.awt.Color(0xFA, 0x2D, 0x48)
+
+        private val workspaceWindowIcons: List<Image> by lazy {
+            createWorkspaceWindowIcons()
+        }
+
+        /**
+         * 同步设置 JFrame 多分辨率图标列表；当窗口已完成 addNotify()（HWND 已创建）时，
+         * setIconImages 会直接触发 WWindowPeer.updateIconImages() 向 Win32 派发 WM_SETICON
+         * （同时覆盖标题栏小图标 ICON_SMALL 与任务栏大图标 ICON_BIG）。
+         */
+        internal fun applyWindowIcons(targetFrame: JFrame) {
+            targetFrame.iconImages = workspaceWindowIcons
+        }
+
+        /**
+         * 仅清除 ICONIFIED 最小化标志位，完整保留 MAXIMIZED_BOTH 等最大化状态。
+         */
+        internal fun restoreFromIconifiedState(currentState: Int): Int =
+            if (currentState and JFrame.ICONIFIED != 0) {
+                currentState and JFrame.ICONIFIED.inv()
+            } else {
+                currentState
+            }
+
+        /**
+         * 复用左侧边栏已有的红底圆角白色双音符（♫）应用图标，生成多分辨率 AWT 窗口图标集合，
+         * 覆盖 Windows 原生标题栏左上角（ICON_SMALL）与任务栏（ICON_BIG），替代 JetBrains Runtime 默认 JB 图标。
+         */
+        internal fun createWorkspaceWindowIcons(): List<BufferedImage> =
+            WINDOW_ICON_SIZES.map { size -> renderWorkspaceWindowIcon(size) }
+
+        internal fun renderWorkspaceWindowIcon(size: Int): BufferedImage {
+            val image = BufferedImage(size, size, BufferedImage.TYPE_INT_ARGB)
+            val g = image.createGraphics()
+            try {
+                g.setRenderingHint(RenderingHints.KEY_ANTIALIASING, RenderingHints.VALUE_ANTIALIAS_ON)
+                g.setRenderingHint(RenderingHints.KEY_RENDERING, RenderingHints.VALUE_RENDER_QUALITY)
+                g.setRenderingHint(RenderingHints.KEY_STROKE_CONTROL, RenderingHints.VALUE_STROKE_PURE)
+
+                val s = size.toDouble()
+                val inset = (s * 0.04).coerceAtLeast(0.5)
+                val boxSize = s - inset * 2.0
+                val arc = boxSize * 0.5 // RoundRectangle2D arcWidth/arcHeight = 2 * cornerRadius (25% radius)
+
+                g.color = APPLE_CRIMSON_AWT
+                g.fill(RoundRectangle2D.Double(inset, inset, boxSize, boxSize, arc, arc))
+
+                // 绘制居中白色双八分音符（♫）矢量图形，确保任意 DPI 与无特定符号字体环境下均清晰锐利
+                g.color = java.awt.Color.WHITE
+                val stemWidth = (s * 0.085).coerceAtLeast(1.3)
+                g.stroke = BasicStroke(stemWidth.toFloat(), BasicStroke.CAP_ROUND, BasicStroke.JOIN_ROUND)
+
+                val leftStemX = s * 0.39
+                val rightStemX = s * 0.69
+                val leftTopY = s * 0.31
+                val rightTopY = s * 0.25
+                val leftBottomY = s * 0.68
+                val rightBottomY = s * 0.63
+
+                // 音符竖杆
+                g.draw(Path2D.Double().apply {
+                    moveTo(leftStemX, leftTopY)
+                    lineTo(leftStemX, leftBottomY)
+                    moveTo(rightStemX, rightTopY)
+                    lineTo(rightStemX, rightBottomY)
+                })
+
+                // 顶部倾斜连接横梁
+                val beamThickness = (s * 0.11).coerceAtLeast(1.8)
+                val beam = Path2D.Double().apply {
+                    moveTo(leftStemX - stemWidth * 0.45, leftTopY)
+                    lineTo(rightStemX + stemWidth * 0.45, rightTopY)
+                    lineTo(rightStemX + stemWidth * 0.45, rightTopY + beamThickness)
+                    lineTo(leftStemX - stemWidth * 0.45, leftTopY + beamThickness)
+                    closePath()
+                }
+                g.fill(beam)
+
+                // 左右椭圆符头
+                val headW = s * 0.21
+                val headH = s * 0.155
+                g.fill(Ellipse2D.Double(leftStemX - headW + stemWidth * 0.42, leftBottomY - headH * 0.55, headW, headH))
+                g.fill(Ellipse2D.Double(rightStemX - headW + stemWidth * 0.42, rightBottomY - headH * 0.55, headW, headH))
+            } finally {
+                g.dispose()
+            }
+            return image
+        }
     }
 }
