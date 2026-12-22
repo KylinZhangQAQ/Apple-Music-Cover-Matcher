@@ -5,6 +5,7 @@ import androidx.compose.foundation.LocalScrollbarStyle
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.font.FontFamily
@@ -41,6 +42,16 @@ fun resolveIsDarkTheme(preference: ThemePreference, systemIsDark: Boolean): Bool
         ThemePreference.LIGHT -> false
         ThemePreference.FOLLOW_SYSTEM -> systemIsDark
     }
+
+/**
+ * 为弹出下拉菜单解析 100% 不透明的表面背景色：
+ * 优先复用当前主题的 `SaltTheme.colors.popup`；若该色值带透明度，则合成到当前主题不透明底色上，
+ * 确保深色与浅色模式下菜单均不透出后方控件。
+ */
+fun resolveOpaquePopupBackground(popupColor: Color, fallbackBackground: Color): Color {
+    if (popupColor.alpha >= 0.999f) return popupColor
+    return popupColor.compositeOver(fallbackBackground.copy(alpha = 1f)).copy(alpha = 1f)
+}
 
 fun interface SystemThemeDetector {
     /**
@@ -143,6 +154,11 @@ object AppPalette {
 
     val BgMain: Color @Composable get() = SaltTheme.colors.background
     val BgCard: Color @Composable get() = SaltTheme.colors.subBackground
+    val BgPopup: Color
+        @Composable get() = resolveOpaquePopupBackground(
+            popupColor = SaltTheme.colors.popup,
+            fallbackBackground = SaltTheme.colors.background,
+        )
     val TextPrimary: Color @Composable get() = SaltTheme.colors.text
     val TextSecondary: Color @Composable get() = SaltTheme.colors.subText
     val Stroke: Color @Composable get() = SaltTheme.colors.stroke

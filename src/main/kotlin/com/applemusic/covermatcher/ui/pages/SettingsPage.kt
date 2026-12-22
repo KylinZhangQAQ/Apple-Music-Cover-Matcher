@@ -27,6 +27,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -388,13 +390,17 @@ private fun FontFamilyPicker(
                 onDismissRequest = { expanded = false },
                 properties = PopupProperties(focusable = true),
             ) {
+                val popupBg = AppPalette.BgPopup
+                val selectedRowBg = AppPalette.Accent.copy(alpha = 0.18f).compositeOver(popupBg)
+                val popupShape = RoundedCornerShape(10.dp)
                 Column(
                     modifier = Modifier
                         .width(320.dp)
                         .heightIn(max = 420.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(AppPalette.BgCard)
-                        .border(1.dp, AppPalette.Stroke.copy(alpha = 0.75f), RoundedCornerShape(10.dp))
+                        .shadow(elevation = 10.dp, shape = popupShape, clip = false)
+                        .clip(popupShape)
+                        .background(popupBg)
+                        .border(1.dp, AppPalette.Stroke.copy(alpha = 0.75f), popupShape)
                         .verticalScroll(rememberScrollState())
                         .padding(vertical = 6.dp),
                 ) {
@@ -403,9 +409,7 @@ private fun FontFamilyPicker(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(
-                                    if (isSelected) AppPalette.Accent.copy(alpha = 0.16f) else AppPalette.BgCard,
-                                )
+                                .background(if (isSelected) selectedRowBg else popupBg)
                                 .clickable {
                                     onSelected(family)
                                     expanded = false

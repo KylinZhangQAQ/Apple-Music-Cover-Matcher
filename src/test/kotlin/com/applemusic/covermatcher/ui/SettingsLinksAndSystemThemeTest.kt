@@ -2,6 +2,7 @@
 
 package com.applemusic.covermatcher.ui
 
+import androidx.compose.ui.graphics.Color
 import com.applemusic.covermatcher.application.PluginSettingsStore
 import com.applemusic.covermatcher.ui.pages.PROJECT_GITHUB_URL
 import com.applemusic.covermatcher.ui.pages.SALT_PLAYER_PLUGINS_TOPIC_URL
@@ -9,7 +10,9 @@ import com.applemusic.covermatcher.ui.theme.SystemThemeDetector
 import com.applemusic.covermatcher.ui.theme.SystemThemeMonitor
 import com.applemusic.covermatcher.ui.theme.ThemePreference
 import com.applemusic.covermatcher.ui.theme.WindowsSystemThemeDetector
+import com.applemusic.covermatcher.ui.theme.WindowsTitleBarTheme
 import com.applemusic.covermatcher.ui.theme.resolveIsDarkTheme
+import com.applemusic.covermatcher.ui.theme.resolveOpaquePopupBackground
 import com.xuncorp.spw.workshop.api.config.ConfigHelper
 import com.xuncorp.spw.workshop.api.config.ConfigManager
 import org.junit.Assert.assertEquals
@@ -143,6 +146,107 @@ class SettingsLinksAndSystemThemeTest {
         } finally {
             store3.close()
         }
+    }
+
+    @Test
+    fun `resolveOpaquePopupBackground guarantees fully opaque surface in both dark and light themes`() {
+        val opaqueDark = Color(0xFF282828)
+        val opaqueLight = Color(0xFFFFFFFF)
+        val darkMainBg = Color(0xFF1A1A1A)
+        val lightMainBg = Color(0xFFF4F4F4)
+
+        // 已经不透明的 popup 颜色原样返回
+        assertEquals(opaqueDark, resolveOpaquePopupBackground(opaqueDark, darkMainBg))
+        assertEquals(opaqueLight, resolveOpaquePopupBackground(opaqueLight, lightMainBg))
+
+        // 半透明（如 SaltColors.subBackground 在浅色 0x80FFFFFF / 深色低 alpha）必须合成为 100% 不透明
+        val semiLight = Color(0x80FFFFFF)
+        val resolvedLight = resolveOpaquePopupBackground(semiLight, lightMainBg)
+        assertEquals(1f, resolvedLight.alpha, 0.0001f)
+
+        val semiDark = Color(0x1FFFFFFF)
+        val resolvedDark = resolveOpaquePopupBackground(semiDark, darkMainBg)
+        assertEquals(1f, resolvedDark.alpha, 0.0001f)
+        assertTrue(resolvedDark.red > darkMainBg.red)
+    }
+
+    @Test
+    fun `WindowsTitleBarTheme applies attr 20 for dark and light, falls back to attr 19, and handles errors safely`() {
+        val calls = mutableListOf<Triple<Long, Int, Int>>()
+        val refreshedHwnds = mutableListOf<Long>()
+
+        // 1. 深色模式 -> attr=20, value=1
+        val darkRes = WindowsTitleBarTheme.applyDarkTitleBarToHwnd(
+            hwnd = 0x1234L,
+            isDark = true,
+            setter = { h, attr, v ->
+                calls += Triple(h, attr, v)
+                0
+            },
+            frameRefresher = { refreshedHwnds += it },
+        )
+        assertTrue(darkRes.applied)
+        assertEquals(0x1234L, darkRes.hwnd)
+        assertEquals("0x1234", darkRes.hwndHex)
+        assertEquals(0, darkRes.hresult)
+        assertEquals("0x00000000", darkRes.hresultHex)
+        assertEquals(WindowsTitleBarTheme.DWMWA_USE_IMMERSIVE_DARK_MODE, darkRes.usedAttribute)
+        assertEquals(listOf(Triple(0x1234L, 20, 1)), calls)
+        assertEquals(listOf(0x1234L), refreshedHwnds)
+
+        // 2. 浅色模式 -> attr=20, value=0
+        calls.clear()
+        refreshedHwnds.clear()
+        val lightRes = WindowsTitleBarTheme.applyDarkTitleBarToHwnd(
+            hwnd = 0x1234L,
+            isDark = false,
+            setter = { h, attr, v ->
+                calls += Triple(h, attr, v)
+                0
+            },
+            frameRefresher = { refreshedHwnds += it },
+        )
+        assertTrue(lightRes.applied)
+        assertEquals(WindowsTitleBarTheme.DWMWA_USE_IMMERSIVE_DARK_MODE, lightRes.usedAttribute)
+        assertEquals(listOf(Triple(0x1234L, 20, 0)), calls)
+        assertEquals(listOf(0x1234L), refreshedHwnds)
+
+        // 3. Win10 旧版不支持 attr=20 时自动回退 attr=19
+        calls.clear()
+        refreshedHwnds.clear()
+        val fallbackRes = WindowsTitleBarTheme.applyDarkTitleBarToHwnd(
+            hwnd = 0x5678L,
+            isDark = true,
+            setter = { h, attr, v ->
+                calls += Triple(h, attr, v)
+                if (attr == 20) -2147024809 else 0
+            },
+            frameRefresher = { refreshedHwnds += it },
+        )
+        assertTrue(fallbackRes.applied)
+        assertEquals(WindowsTitleBarTheme.DWMWA_USE_IMMERSIVE_DARK_MODE_BEFORE_20H1, fallbackRes.usedAttribute)
+        assertEquals(listOf(Triple(0x5678L, 20, 1), Triple(0x5678L, 19, 1)), calls)
+        assertEquals(listOf(0x5678L), refreshedHwnds)
+
+        // 4. 两个属性都失败或 HWND 无效时不抛异常、不触发重绘
+        refreshedHwnds.clear()
+        val failRes = WindowsTitleBarTheme.applyDarkTitleBarToHwnd(
+            hwnd = 0x9999L,
+            isDark = true,
+            setter = { _, _, _ -> -1 },
+            frameRefresher = { refreshedHwnds += it },
+        )
+        assertFalse(failRes.applied)
+        assertTrue(refreshedHwnds.isEmpty())
+
+        val invalidHwndRes = WindowsTitleBarTheme.applyDarkTitleBarToHwnd(
+            hwnd = 0L,
+            isDark = true,
+            setter = { _, _, _ -> 0 },
+            frameRefresher = { refreshedHwnds += it },
+        )
+        assertFalse(invalidHwndRes.applied)
+        assertTrue(refreshedHwnds.isEmpty())
     }
 
     private fun createInMemoryConfigManager(store: MutableMap<String, Any?>): ConfigManager {

@@ -45,6 +45,7 @@ import com.applemusic.covermatcher.ui.theme.AppPalette
 import com.applemusic.covermatcher.ui.theme.CoverMatcherTheme
 import com.applemusic.covermatcher.ui.theme.SystemThemeMonitor
 import com.applemusic.covermatcher.ui.theme.ThemePreference
+import com.applemusic.covermatcher.ui.theme.WindowsTitleBarTheme
 import com.applemusic.covermatcher.ui.theme.resolveIsDarkTheme
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
@@ -66,6 +67,7 @@ import javax.swing.WindowConstants
 fun CoverMatcherAppShell(
     viewModel: CoverMatcherViewModel,
     systemThemeMonitor: SystemThemeMonitor = SystemThemeMonitor(logger = viewModel.logger),
+    onResolvedDarkThemeChanged: (Boolean) -> Unit = {},
 ) {
     val activePage by viewModel.currentPage.collectAsState()
     val previewSession by viewModel.previewState.collectAsState()
@@ -85,6 +87,9 @@ fun CoverMatcherAppShell(
     }
 
     val isDark = resolveIsDarkTheme(themePref, systemIsDark)
+    LaunchedEffect(isDark) {
+        onResolvedDarkThemeChanged(isDark)
+    }
 
     CoverMatcherTheme(
         isDarkTheme = isDark,
@@ -240,9 +245,16 @@ class CoverWorkspaceWindowManager(
     private var frame: JFrame? = null
     private var closed = false
 
+    @Volatile
+    private var lastResolvedDarkTheme: Boolean = resolveIsDarkTheme(
+        preference = viewModel.themePreference.value,
+        systemIsDark = systemThemeMonitor.isSystemDark.value,
+    )
+
     fun open(targetPage: WorkspacePage? = null) {
         targetPage?.let { viewModel.selectPage(it) }
         systemThemeMonitor.refreshNow()
+        lastResolvedDarkTheme = resolveCurrentDarkTheme()
         if (viewModel.libraryAdapter.libraryTracks.value.isEmpty()) {
             viewModel.refreshLibrary()
         }
@@ -251,6 +263,7 @@ class CoverWorkspaceWindowManager(
             val existing = frame
             if (existing != null && existing.isDisplayable) {
                 systemThemeMonitor.refreshNow()
+                lastResolvedDarkTheme = resolveCurrentDarkTheme()
                 applyWindowIcons(existing)
                 existing.isVisible = true
                 val restoredState = restoreFromIconifiedState(existing.extendedState)
@@ -258,6 +271,7 @@ class CoverWorkspaceWindowManager(
                     existing.extendedState = restoredState
                 }
                 applyWindowIcons(existing)
+                applyWindowTitleBarTheme(existing, lastResolvedDarkTheme)
                 existing.toFront()
                 existing.requestFocus()
                 schedulePostShowIconSync(existing)
@@ -269,6 +283,15 @@ class CoverWorkspaceWindowManager(
                     CoverMatcherAppShell(
                         viewModel = viewModel,
                         systemThemeMonitor = systemThemeMonitor,
+                        onResolvedDarkThemeChanged = { isDark ->
+                            lastResolvedDarkTheme = isDark
+                            runOnEdt {
+                                val activeFrame = frame
+                                if (!closed && activeFrame != null && activeFrame.isDisplayable) {
+                                    applyWindowTitleBarTheme(activeFrame, isDark)
+                                }
+                            }
+                        },
                     )
                 }
             }
@@ -285,10 +308,23 @@ class CoverWorkspaceWindowManager(
                     override fun windowOpened(e: WindowEvent?) {
                         applyWindowIcons(this@apply)
                         systemThemeMonitor.refreshNow()
+                        lastResolvedDarkTheme = resolveCurrentDarkTheme()
+                        applyWindowTitleBarTheme(this@apply, lastResolvedDarkTheme)
                     }
 
                     override fun windowActivated(e: WindowEvent?) {
                         systemThemeMonitor.refreshNow()
+                        val resolved = resolveCurrentDarkTheme()
+                        lastResolvedDarkTheme = resolved
+                        applyWindowTitleBarTheme(this@apply, resolved)
+                    }
+
+                    override fun windowDeiconified(e: WindowEvent?) {
+                        applyWindowIcons(this@apply)
+                        systemThemeMonitor.refreshNow()
+                        val resolved = resolveCurrentDarkTheme()
+                        lastResolvedDarkTheme = resolved
+                        applyWindowTitleBarTheme(this@apply, resolved)
                     }
 
                     override fun windowClosing(e: WindowEvent?) {
@@ -299,6 +335,7 @@ class CoverWorkspaceWindowManager(
             }
             frame = newFrame
             applyWindowIcons(newFrame)
+            applyWindowTitleBarTheme(newFrame, lastResolvedDarkTheme)
             schedulePostShowIconSync(newFrame)
         }
     }
@@ -314,10 +351,25 @@ class CoverWorkspaceWindowManager(
         }
     }
 
+    private fun resolveCurrentDarkTheme(): Boolean =
+        resolveIsDarkTheme(
+            preference = viewModel.themePreference.value,
+            systemIsDark = systemThemeMonitor.isSystemDark.value,
+        )
+
+    private fun applyWindowTitleBarTheme(targetFrame: JFrame, isDark: Boolean) {
+        WindowsTitleBarTheme.applyDarkTitleBar(
+            window = targetFrame,
+            isDark = isDark,
+            logger = viewModel.logger,
+        )
+    }
+
     private fun schedulePostShowIconSync(targetFrame: JFrame) {
         EventQueue.invokeLater {
             if (!closed && frame === targetFrame && targetFrame.isDisplayable) {
                 applyWindowIcons(targetFrame)
+                applyWindowTitleBarTheme(targetFrame, lastResolvedDarkTheme)
             }
         }
     }
