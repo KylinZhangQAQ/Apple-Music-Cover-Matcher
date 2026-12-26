@@ -21,7 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -58,7 +58,7 @@ fun CoverPreviewDialog(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.65f))
+            .background(AppPalette.Scrim)
             .clickable { viewModel.closePreview() },
         contentAlignment = Alignment.Center,
     ) {
@@ -67,8 +67,9 @@ fun CoverPreviewDialog(
             modifier = Modifier
                 .widthIn(min = 680.dp, max = 960.dp)
                 .fillMaxHeight(0.90f)
+                .shadow(elevation = 16.dp, shape = cardShape, clip = false)
                 .clip(cardShape)
-                .background(AppPalette.BgCard)
+                .background(AppPalette.BgDialog)
                 .border(1.dp, AppPalette.Stroke, cardShape)
                 .clickable(enabled = false) {}
                 .padding(22.dp),

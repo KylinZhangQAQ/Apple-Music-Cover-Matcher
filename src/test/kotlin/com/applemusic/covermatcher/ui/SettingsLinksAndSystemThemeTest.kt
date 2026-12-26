@@ -13,6 +13,10 @@ import com.applemusic.covermatcher.ui.theme.WindowsSystemThemeDetector
 import com.applemusic.covermatcher.ui.theme.WindowsTitleBarTheme
 import com.applemusic.covermatcher.ui.theme.resolveIsDarkTheme
 import com.applemusic.covermatcher.ui.theme.resolveOpaquePopupBackground
+import com.applemusic.covermatcher.ui.theme.resolveOpaqueSurfaceColor
+import com.applemusic.covermatcher.ui.theme.resolveWindowBackgroundAwtColor
+import com.moriafly.salt.ui.darkSaltColors
+import com.moriafly.salt.ui.lightSaltColors
 import com.xuncorp.spw.workshop.api.config.ConfigHelper
 import com.xuncorp.spw.workshop.api.config.ConfigManager
 import org.junit.Assert.assertEquals
@@ -247,6 +251,35 @@ class SettingsLinksAndSystemThemeTest {
         )
         assertFalse(invalidHwndRes.applied)
         assertTrue(refreshedHwnds.isEmpty())
+    }
+
+    @Test
+    fun `Salt UI dark and light dialog popup and window backgrounds are 100 percent opaque and theme consistent`() {
+        val dark = darkSaltColors()
+        val light = lightSaltColors()
+
+        // 验证 Salt UI 原生 subBackground 确实带透明度，而统一解析出的 dialog/popup/main 均 100% 不透明
+        assertTrue(dark.subBackground.alpha < 1f)
+        assertTrue(light.subBackground.alpha < 1f)
+
+        val darkDialog = resolveOpaqueSurfaceColor(dark.popup, dark.background)
+        val lightDialog = resolveOpaqueSurfaceColor(light.popup, light.background)
+        val darkFallbackCard = resolveOpaqueSurfaceColor(dark.subBackground, dark.background)
+        val lightFallbackCard = resolveOpaqueSurfaceColor(light.subBackground, light.background)
+
+        assertEquals(1f, darkDialog.alpha, 0.0001f)
+        assertEquals(1f, lightDialog.alpha, 0.0001f)
+        assertEquals(1f, darkFallbackCard.alpha, 0.0001f)
+        assertEquals(1f, lightFallbackCard.alpha, 0.0001f)
+
+        // 验证 Swing JFrame / ComposePanel 原生背景色在深浅色下均不透明且明暗区分明显
+        val darkAwt = resolveWindowBackgroundAwtColor(isDarkTheme = true)
+        val lightAwt = resolveWindowBackgroundAwtColor(isDarkTheme = false)
+
+        assertEquals(255, darkAwt.alpha)
+        assertEquals(255, lightAwt.alpha)
+        assertTrue("Dark window background should be dark: $darkAwt", darkAwt.red < 60 && darkAwt.green < 60 && darkAwt.blue < 60)
+        assertTrue("Light window background should be light: $lightAwt", lightAwt.red > 220 && lightAwt.green > 220 && lightAwt.blue > 220)
     }
 
     private fun createInMemoryConfigManager(store: MutableMap<String, Any?>): ConfigManager {

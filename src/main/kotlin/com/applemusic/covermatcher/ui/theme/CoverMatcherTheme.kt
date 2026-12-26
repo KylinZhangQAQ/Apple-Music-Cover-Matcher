@@ -6,6 +6,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.font.FontFamily
@@ -13,6 +14,8 @@ import androidx.compose.ui.unit.Density
 import com.applemusic.covermatcher.diagnostics.PluginLogger
 import com.moriafly.salt.ui.SaltConfigs
 import com.moriafly.salt.ui.SaltTheme
+import com.moriafly.salt.ui.darkSaltColors
+import com.moriafly.salt.ui.lightSaltColors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,13 +47,30 @@ fun resolveIsDarkTheme(preference: ThemePreference, systemIsDark: Boolean): Bool
     }
 
 /**
- * 为弹出下拉菜单解析 100% 不透明的表面背景色：
- * 优先复用当前主题的 `SaltTheme.colors.popup`；若该色值带透明度，则合成到当前主题不透明底色上，
- * 确保深色与浅色模式下菜单均不透出后方控件。
+ * 统一不透明表面色解析：
+ * - 若表面色已完全不透明（alpha >= 0.999），原样返回；
+ * - 若带透明度（如 Salt UI 的半透明卡片表面），则合成到当前主题的不透明底色上并强制 alpha = 1.0，
+ *   确保弹窗、模态对话框、下拉菜单与悬浮面板在深/浅色模式下均不发生背景穿透。
  */
-fun resolveOpaquePopupBackground(popupColor: Color, fallbackBackground: Color): Color {
-    if (popupColor.alpha >= 0.999f) return popupColor
-    return popupColor.compositeOver(fallbackBackground.copy(alpha = 1f)).copy(alpha = 1f)
+fun resolveOpaqueSurfaceColor(surfaceColor: Color, fallbackBackground: Color): Color {
+    if (surfaceColor.alpha >= 0.999f) return surfaceColor
+    return surfaceColor.compositeOver(fallbackBackground.copy(alpha = 1f)).copy(alpha = 1f)
+}
+
+/**
+ * 为弹出下拉菜单解析 100% 不透明的表面背景色（复用统一不透明表面色规则）。
+ */
+fun resolveOpaquePopupBackground(popupColor: Color, fallbackBackground: Color): Color =
+    resolveOpaqueSurfaceColor(popupColor, fallbackBackground)
+
+/**
+ * 为 Swing JFrame / contentPane / ComposePanel 解析与当前 Salt UI 主题完全一致的不透明 AWT 背景色，
+ * 避免深色模式下窗口首次打开、缩放或隐藏重开时闪现 Swing 默认浅灰底色或边缘白边。
+ */
+fun resolveWindowBackgroundAwtColor(isDarkTheme: Boolean): java.awt.Color {
+    val saltBg = if (isDarkTheme) darkSaltColors().background else lightSaltColors().background
+    val opaqueBg = resolveOpaqueSurfaceColor(saltBg, saltBg)
+    return java.awt.Color(opaqueBg.toArgb() and 0x00FFFFFF, false)
 }
 
 fun interface SystemThemeDetector {
@@ -152,13 +172,23 @@ object AppPalette {
     val WarningAmber = Color(0xFFE69900)
     val DangerRed = Color(0xFFE04646)
 
-    val BgMain: Color @Composable get() = SaltTheme.colors.background
+    val BgMain: Color
+        @Composable get() = resolveOpaqueSurfaceColor(
+            surfaceColor = SaltTheme.colors.background,
+            fallbackBackground = SaltTheme.colors.background,
+        )
     val BgCard: Color @Composable get() = SaltTheme.colors.subBackground
     val BgPopup: Color
         @Composable get() = resolveOpaquePopupBackground(
             popupColor = SaltTheme.colors.popup,
             fallbackBackground = SaltTheme.colors.background,
         )
+    val BgDialog: Color
+        @Composable get() = resolveOpaqueSurfaceColor(
+            surfaceColor = SaltTheme.colors.popup,
+            fallbackBackground = SaltTheme.colors.background,
+        )
+    val Scrim: Color = Color.Black.copy(alpha = 0.58f)
     val TextPrimary: Color @Composable get() = SaltTheme.colors.text
     val TextSecondary: Color @Composable get() = SaltTheme.colors.subText
     val Stroke: Color @Composable get() = SaltTheme.colors.stroke

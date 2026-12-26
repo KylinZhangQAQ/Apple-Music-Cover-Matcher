@@ -47,6 +47,7 @@ import com.applemusic.covermatcher.ui.theme.SystemThemeMonitor
 import com.applemusic.covermatcher.ui.theme.ThemePreference
 import com.applemusic.covermatcher.ui.theme.WindowsTitleBarTheme
 import com.applemusic.covermatcher.ui.theme.resolveIsDarkTheme
+import com.applemusic.covermatcher.ui.theme.resolveWindowBackgroundAwtColor
 import com.moriafly.salt.ui.SaltTheme
 import com.moriafly.salt.ui.Text
 import java.awt.BasicStroke
@@ -278,7 +279,10 @@ class CoverWorkspaceWindowManager(
                 return@runOnEdt
             }
 
+            val initialWindowBg = resolveWindowBackgroundAwtColor(lastResolvedDarkTheme)
             val composePanel = ComposePanel().apply {
+                background = initialWindowBg
+                isOpaque = true
                 setContent {
                     CoverMatcherAppShell(
                         viewModel = viewModel,
@@ -299,6 +303,8 @@ class CoverWorkspaceWindowManager(
             val uiScale = (viewModel.settingsStore.state.value.appearanceFontScale.coerceIn(85, 125)) / 100.0
             val newFrame = JFrame("Apple Music Cover Matcher — Salt Player 独立封面管理").apply {
                 applyWindowIcons(this)
+                background = initialWindowBg
+                contentPane.background = initialWindowBg
                 defaultCloseOperation = WindowConstants.HIDE_ON_CLOSE
                 minimumSize = Dimension((940 * uiScale).toInt(), (620 * uiScale).toInt())
                 size = Dimension((1160 * uiScale).toInt(), (760 * uiScale).toInt())
@@ -358,11 +364,21 @@ class CoverWorkspaceWindowManager(
         )
 
     private fun applyWindowTitleBarTheme(targetFrame: JFrame, isDark: Boolean) {
+        applyWindowBackgroundColor(targetFrame, isDark)
         WindowsTitleBarTheme.applyDarkTitleBar(
             window = targetFrame,
             isDark = isDark,
             logger = viewModel.logger,
         )
+    }
+
+    private fun applyWindowBackgroundColor(targetFrame: JFrame, isDark: Boolean) {
+        val bg = resolveWindowBackgroundAwtColor(isDark)
+        targetFrame.background = bg
+        targetFrame.contentPane?.background = bg
+        targetFrame.contentPane?.components?.forEach { child ->
+            child.background = bg
+        }
     }
 
     private fun schedulePostShowIconSync(targetFrame: JFrame) {

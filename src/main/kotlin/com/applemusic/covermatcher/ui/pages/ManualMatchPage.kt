@@ -38,7 +38,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -311,17 +311,19 @@ fun ManualMatchPage(viewModel: CoverMatcherViewModel) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.55f))
+                    .background(AppPalette.Scrim)
                     .clickable { showTrackSelector = false },
                 contentAlignment = Alignment.Center,
             ) {
+                val modalShape = RoundedCornerShape(14.dp)
                 Column(
                     modifier = Modifier
                         .width(620.dp)
                         .heightIn(max = 520.dp)
-                        .clip(RoundedCornerShape(14.dp))
-                        .background(AppPalette.BgCard)
-                        .border(1.dp, AppPalette.Stroke, RoundedCornerShape(14.dp))
+                        .shadow(elevation = 16.dp, shape = modalShape, clip = false)
+                        .clip(modalShape)
+                        .background(AppPalette.BgDialog)
+                        .border(1.dp, AppPalette.Stroke, modalShape)
                         .clickable(enabled = false) {}
                         .padding(18.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp),

@@ -33,6 +33,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
@@ -459,7 +460,7 @@ fun ModalConfirmOverlay(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.52f))
+            .background(AppPalette.Scrim)
             .clickable(onClick = onCancel),
         contentAlignment = Alignment.Center,
     ) {
@@ -467,8 +468,9 @@ fun ModalConfirmOverlay(
         Column(
             modifier = Modifier
                 .widthIn(min = 340.dp, max = 460.dp)
+                .shadow(elevation = 16.dp, shape = shape, clip = false)
                 .clip(shape)
-                .background(AppPalette.BgCard)
+                .background(AppPalette.BgDialog)
                 .border(1.dp, AppPalette.Stroke, shape)
                 .clickable(enabled = false) {}
                 .padding(20.dp),
