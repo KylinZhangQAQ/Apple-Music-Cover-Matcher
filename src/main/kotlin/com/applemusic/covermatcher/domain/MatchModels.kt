@@ -59,6 +59,7 @@ enum class MatchConfidence(val label: String) {
 data class MatchCandidate(
     val appleAlbumId: String,
     val appleTrackId: String? = null,
+    val appleArtistId: String? = null,
     val albumName: String,
     val trackName: String? = null,
     val artistName: String,

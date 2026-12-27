@@ -602,6 +602,7 @@ class AppleMusicSearchProvider(
 
             val collectionId = obj.idString("collectionId")
             val trackId = obj.idString("trackId")
+            val artistId = obj.idString("artistId")
             val albumName = obj.str("collectionName").ifBlank { obj.str("collectionCensoredName") }
             val trackName = if (wrapperType == "track") {
                 obj.str("trackName").ifBlank { obj.str("trackCensoredName") }.takeIf(String::isNotBlank)
@@ -617,6 +618,7 @@ class AppleMusicSearchProvider(
             MatchCandidate(
                 appleAlbumId = collectionId.ifBlank { trackId },
                 appleTrackId = trackId.takeIf(String::isNotBlank),
+                appleArtistId = artistId.takeIf(String::isNotBlank),
                 albumName = albumName,
                 trackName = trackName,
                 artistName = artistName,

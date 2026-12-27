@@ -148,7 +148,7 @@ class MatchingEngine(
             !isVariousArtistsAlbum &&
             !albumCoverMatch &&
             artistSim < MIN_SAFE_ARTIST_SIMILARITY &&
-            TextNormalizer.isCrossScriptCjkAndLatin(localPrimaryArtistForScript, candidate.artistName) &&
+            TextNormalizer.isCrossScriptNonLatinAndLatin(localPrimaryArtistForScript, candidate.artistName) &&
             !TextNormalizer.areKnownDifferentBilingualArtists(localPrimaryArtistForScript, candidate.artistName)
         val artistConflict = tributeConflict || (
             hasLocalArtist &&
@@ -385,6 +385,7 @@ class MatchingEngine(
                 var bestTrackCount = best.trackCount
                 var bestDuration = best.durationMs
                 var bestTrackName = best.trackName
+                var bestArtistId = best.appleArtistId
 
                 for (m in members) {
                     if (m.mergedStorefronts.isNotEmpty()) storefronts.addAll(m.mergedStorefronts)
@@ -403,9 +404,11 @@ class MatchingEngine(
                     if (bestTrackCount == null && m.trackCount != null) bestTrackCount = m.trackCount
                     if (bestDuration == null && m.durationMs != null) bestDuration = m.durationMs
                     if (bestTrackName.isNullOrBlank() && !m.trackName.isNullOrBlank()) bestTrackName = m.trackName
+                    if (bestArtistId.isNullOrBlank() && !m.appleArtistId.isNullOrBlank()) bestArtistId = m.appleArtistId
                 }
 
                 best.copy(
+                    appleArtistId = bestArtistId,
                     releaseYear = bestYear,
                     trackCount = bestTrackCount,
                     durationMs = bestDuration,
@@ -424,12 +427,15 @@ class MatchingEngine(
             TextNormalizer.stripEditionNoiseForAlbumKey(candidate.albumName).ifBlank { candidate.albumName },
             stripBrackets = true,
         )
-        val primaryArtist = candidate.artists.firstOrNull() ?: candidate.artistName
-        val artistAliases = TextNormalizer.expandArtistAliases(primaryArtist)
-        val canonicalArtist = artistAliases.minOrNull()?.replace(" ", "")
-            ?: TextNormalizer.compact(primaryArtist, stripBrackets = false)
+        // 优先使用 Apple Music 稳定的唯一艺人 ID（appleArtistId），使未收录于别名表的跨区艺人也能自动聚合互补中英文艺名
+        val artistKey = candidate.appleArtistId?.takeIf(String::isNotBlank)?.let { "id:$it" } ?: run {
+            val primaryArtist = candidate.artists.firstOrNull() ?: candidate.artistName
+            val artistAliases = TextNormalizer.expandArtistAliases(primaryArtist)
+            artistAliases.minOrNull()?.replace(" ", "")
+                ?: TextNormalizer.compact(primaryArtist, stripBrackets = false)
+        }
         val editionBucket = extractEditionBucket(candidate.albumName)
-        return "$coreAlbum|$canonicalArtist|$editionBucket"
+        return "$coreAlbum|$artistKey|$editionBucket"
     }
 
     private fun extractEditionBucket(albumName: String): String {

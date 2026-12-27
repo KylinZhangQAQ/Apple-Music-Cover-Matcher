@@ -155,10 +155,13 @@ class AmllCompatBridge(
         reason: String,
     ) {
         if (!enabled.get()) return
+        val gen = syncGeneration.incrementAndGet()
+        cancelPendingSettles()
         if (clearAllCache) {
             clearNormalizedCache()
         }
         // 切歌瞬间同步占位 AMLL CoverPaletteReader.pending[trackId]（零磁盘/图像 I/O，<0.2ms）：
+        // 先推进 syncGeneration 再在 synchronized(coversReader) 内占位，彻底消除与在途 enable(clearAllCache=true) 任务的并发竞态；
         // 让紧随其后的 AMLL covers.load(trackId) 复用该未完成 Future 并原生保持 artworkLoading=true，
         // 避免冷启动解码期间落入 null 暗色中间态而破坏上一首到新曲目的 1.8s 背景渐变动画。
         if (overrideActive && !clearAllCache && reason == "track-changed" && !trackId.isNullOrBlank()) {
@@ -170,6 +173,7 @@ class AmllCompatBridge(
             clearAllCache = clearAllCache,
             injectCover = overrideActive,
             reason = reason,
+            preallocatedGeneration = gen,
         )
     }
 
@@ -266,9 +270,12 @@ class AmllCompatBridge(
         clearAllCache: Boolean,
         injectCover: Boolean,
         reason: String,
+        preallocatedGeneration: Long? = null,
     ) {
-        val gen = syncGeneration.incrementAndGet()
-        cancelPendingSettles()
+        val gen = preallocatedGeneration ?: syncGeneration.incrementAndGet()
+        if (preallocatedGeneration == null) {
+            cancelPendingSettles()
+        }
         if (clearAllCache) {
             clearInjectedTrackRefs()
         }
@@ -447,9 +454,12 @@ class AmllCompatBridge(
             var deliveredViaNativePending = false
             if (coversReader != null) {
                 if (clearAllCache) {
-                    evictedCount = evictCoverPaletteCache(coversReader, effectiveTrackId, clearAll = true, removePending = true)
-                    clearInjectedTrackRefs()
-                    completeAndClearBridgePendingFutures(null)
+                    synchronized(coversReader) {
+                        if (syncGeneration.get() != expectedGeneration) return
+                        evictedCount = evictCoverPaletteCache(coversReader, effectiveTrackId, clearAll = true, removePending = true)
+                        clearInjectedTrackRefs()
+                        completeAndClearBridgePendingFutures(null)
+                    }
                 }
                 if (injectCover && effectiveTrackId != null) {
                     val coverFile = runCatching {
