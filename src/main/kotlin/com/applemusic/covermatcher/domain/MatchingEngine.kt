@@ -64,7 +64,17 @@ class MatchingEngine(
         val versionEval = evaluateVersionAndMetadata(track, candidate)
         val versionScore100 = round2(versionEval.score * 100.0)
 
-        val yearEval = evaluateReleaseYear(track, candidate, versionEval.isRemasterOrAnniversary)
+        val exactSongAndAlbumMatch = albumSim != null &&
+            albumSim >= 0.95 &&
+            trackEval.singleTrackSim != null &&
+            trackEval.singleTrackSim >= 0.95
+
+        val yearEval = evaluateReleaseYear(
+            track = track,
+            candidate = candidate,
+            isRemasterOrAnniversary = versionEval.isRemasterOrAnniversary,
+            exactSongAndAlbumMatch = exactSongAndAlbumMatch,
+        )
         val yearScore100 = yearEval.score?.let { round2(it * 100.0) }
 
         // 动态加权：
@@ -127,10 +137,24 @@ class MatchingEngine(
         val isVariousArtistsAlbum = isVariousArtists(track.albumArtist) || isVariousArtists(candidate.artistName)
         val strongAlbumMatch = !tributeConflict && albumSim != null && albumSim >= 0.92
         val albumCoverMatch = strongAlbumMatch && localArtistUnreliable && !versionEval.severeConflict
+        // 跨语种未收录艺人缓和：当歌曲名与专辑名均几乎完全一致（>= 0.95）、无翻唱/版本冲突、
+        // 且双方艺人名分属纯汉字与纯拉丁语系（且非已知不同艺人，如 周杰伦 vs JJ Lin）时，
+        // 避免仅因中英文命名差异触发硬性“歌手不匹配保护”，改为降档至 MEDIUM 待确认而非压低至 16%。
+        val localPrimaryArtistForScript = track.albumArtist.ifBlank { track.artist }
+        val crossScriptArtistUncertain = !tributeConflict &&
+            !versionEval.severeConflict &&
+            exactSongAndAlbumMatch &&
+            hasLocalArtist &&
+            !isVariousArtistsAlbum &&
+            !albumCoverMatch &&
+            artistSim < MIN_SAFE_ARTIST_SIMILARITY &&
+            TextNormalizer.isCrossScriptCjkAndLatin(localPrimaryArtistForScript, candidate.artistName) &&
+            !TextNormalizer.areKnownDifferentBilingualArtists(localPrimaryArtistForScript, candidate.artistName)
         val artistConflict = tributeConflict || (
             hasLocalArtist &&
                 !isVariousArtistsAlbum &&
                 !albumCoverMatch &&
+                !crossScriptArtistUncertain &&
                 artistSim < MIN_SAFE_ARTIST_SIMILARITY
             )
 
@@ -150,6 +174,11 @@ class MatchingEngine(
         } else if (artistConflict) {
             total = (total - 35.0).coerceAtMost(45.0)
             penalties += "艺人冲突(-35)"
+        } else if (crossScriptArtistUncertain) {
+            // 歌曲与专辑均高度一致、仅因中英文/罗马化艺名未收录于别名表导致艺人相似度低：
+            // 保持中可信区间（不触发歌手不匹配硬否决，也不直接自动应用 HIGH）。
+            total = maxOf(total, 72.0).coerceAtMost(highConfidenceThreshold - 7.0)
+            penalties += "跨语种艺名待核对"
         }
 
         if (trackConflict) {
@@ -172,12 +201,12 @@ class MatchingEngine(
             penalties += "发行类型差异(原声带/精选集 vs 录音室)(-12)"
         }
 
-        if (yearEval.severeYearConflict) {
-            total = (total - 10.0)
-            if (yearEval.yearDiff >= 8) {
+        if (yearEval.penaltyPoints > 0.0) {
+            total -= yearEval.penaltyPoints
+            if (yearEval.blocksHighConfidence) {
                 total = total.coerceAtMost(highConfidenceThreshold - 3.0)
             }
-            penalties += "发行年份差异(${yearEval.yearDiff}年)(-10)"
+            penalties += "发行年份差异(${yearEval.yearDiff}年)(-${yearEval.penaltyPoints.toInt()})"
         }
 
         if (trackEval.trackListConflict) {
@@ -208,13 +237,14 @@ class MatchingEngine(
 
         val confidence = when {
             artistConflict -> MatchConfidence.LOW
+            crossScriptArtistUncertain -> if (finalTotal >= mediumConfidenceThreshold) MatchConfidence.MEDIUM else MatchConfidence.LOW
             finalTotal >= highConfidenceThreshold &&
                 !albumConflict &&
                 !trackConflict &&
                 !versionEval.severeConflict &&
                 !(versionEval.releaseTypeConflict && !albumCoverMatch) &&
                 !trackEval.trackListConflict &&
-                yearEval.yearDiff < 8 &&
+                !yearEval.blocksHighConfidence &&
                 (albumCoverMatch || passesHighConfidenceCorroboration(albumSim, artistSim, effectiveTrackDim, hasLocalArtist)) ->
                 MatchConfidence.HIGH
             finalTotal >= mediumConfidenceThreshold -> MatchConfidence.MEDIUM
@@ -499,30 +529,45 @@ class MatchingEngine(
     private data class YearEvaluation(
         val score: Double?,
         val yearDiff: Int,
-        val severeYearConflict: Boolean,
+        val penaltyPoints: Double,
+        val blocksHighConfidence: Boolean,
     )
 
     private fun evaluateReleaseYear(
         track: LocalTrack,
         candidate: MatchCandidate,
         isRemasterOrAnniversary: Boolean,
+        exactSongAndAlbumMatch: Boolean,
     ): YearEvaluation {
         val localYear = track.year
         val remoteYear = candidate.releaseYear
         if (localYear !in 1900..2100 || remoteYear == null || remoteYear !in 1900..2100) {
-            return YearEvaluation(score = null, yearDiff = 0, severeYearConflict = false)
+            return YearEvaluation(score = null, yearDiff = 0, penaltyPoints = 0.0, blocksHighConfidence = false)
         }
         val diff = abs(localYear - remoteYear)
         val score = when {
             diff == 0 -> 1.0
-            diff == 1 -> 0.90
-            diff == 2 -> 0.78
-            diff in 3..4 -> 0.55
-            isRemasterOrAnniversary -> 0.65 // 重制版/周年版发行年晚于原版属正常现象
+            diff == 1 -> 0.92
+            diff == 2 -> 0.82
+            diff in 3..4 -> 0.65
+            isRemasterOrAnniversary -> 0.70 // 重制版/周年版发行年晚于原版属正常现象
+            exactSongAndAlbumMatch && diff in 5..7 -> 0.45 // 歌曲与专辑完全一致时的跨地区/再版软惩罚
+            exactSongAndAlbumMatch -> 0.35 // 歌曲与专辑完全一致时的长期再版/重贴标软惩罚
             else -> 0.15
         }
-        val severe = diff >= 5 && !isRemasterOrAnniversary
-        return YearEvaluation(score = score, yearDiff = diff, severeYearConflict = severe)
+        val penaltyPoints = when {
+            isRemasterOrAnniversary || diff < 5 -> 0.0
+            exactSongAndAlbumMatch && diff in 5..7 -> 4.0
+            exactSongAndAlbumMatch -> 6.0
+            else -> 10.0
+        }
+        val blocksHigh = !isRemasterOrAnniversary && diff >= 8 && !exactSongAndAlbumMatch
+        return YearEvaluation(
+            score = score,
+            yearDiff = diff,
+            penaltyPoints = penaltyPoints,
+            blocksHighConfidence = blocksHigh,
+        )
     }
 
     private fun passesHighConfidenceCorroboration(

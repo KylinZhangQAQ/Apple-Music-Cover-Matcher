@@ -56,109 +56,109 @@ object TextNormalizer {
      * 此表仅用于艺人维度辅助等价匹配，绝不放宽不同艺人之间的安全门禁。
      */
     private val BILINGUAL_ARTIST_GROUPS: List<Set<String>> = listOf(
-        setOf("周杰伦", "jay chou"),
-        setOf("林俊杰", "jj lin"),
-        setOf("陈奕迅", "eason chan"),
-        setOf("邓紫棋", "g e m", "gem", "g.e.m."),
-        setOf("孙燕姿", "stefanie sun"),
+        setOf("周杰伦", "jay chou", "zhou jielun", "jielun zhou"),
+        setOf("林俊杰", "jj lin", "lin junjie", "junjie lin"),
+        setOf("陈奕迅", "eason chan", "chen yixun", "yixun chen"),
+        setOf("邓紫棋", "g e m", "gem", "g.e.m.", "deng ziqi", "gloria tang"),
+        setOf("孙燕姿", "stefanie sun", "yanzi sun", "sun yanzi", "yan zi sun", "sun yan zi"),
         setOf("五月天", "mayday"),
-        setOf("蔡依林", "jolin tsai"),
-        setOf("田馥甄", "hebe tien", "hebe"),
-        setOf("蔡健雅", "tanya chua"),
-        setOf("莫文蔚", "karen mok"),
-        setOf("薛之谦", "joker xue"),
+        setOf("蔡依林", "jolin tsai", "cai yilin", "yilin cai"),
+        setOf("田馥甄", "hebe tien", "hebe", "tian fuzhen", "fuzhen tian"),
+        setOf("蔡健雅", "tanya chua", "cai jianya", "jianya cai"),
+        setOf("莫文蔚", "karen mok", "mo wenwei", "wenwei mo"),
+        setOf("薛之谦", "joker xue", "xue zhiqian", "zhiqian xue"),
         setOf("李荣浩", "ronghao li", "li ronghao"),
-        setOf("周兴哲", "eric chou"),
-        setOf("王力宏", "leehom wang", "wang leehom"),
-        setOf("陶喆", "david tao"),
-        setOf("梁静茹", "fish leong"),
-        setOf("张学友", "jacky cheung"),
-        setOf("刘德华", "andy lau"),
-        setOf("张国荣", "leslie cheung"),
-        setOf("王菲", "faye wong"),
-        setOf("张惠妹", "amei", "a mei", "a-mei"),
-        setOf("林宥嘉", "yoga lin"),
+        setOf("周兴哲", "eric chou", "zhou xingzhe", "xingzhe zhou"),
+        setOf("王力宏", "leehom wang", "wang leehom", "wang lihong", "lihong wang"),
+        setOf("陶喆", "david tao", "tao zhe", "zhe tao"),
+        setOf("梁静茹", "fish leong", "liang jingru", "jingru liang"),
+        setOf("张学友", "jacky cheung", "zhang xueyou", "xueyou zhang"),
+        setOf("刘德华", "andy lau", "liu dehua", "dehua liu"),
+        setOf("张国荣", "leslie cheung", "zhang guorong", "guorong zhang"),
+        setOf("王菲", "faye wong", "wang fei", "fei wang"),
+        setOf("张惠妹", "amei", "a mei", "a-mei", "amit", "zhang huimei", "huimei zhang"),
+        setOf("林宥嘉", "yoga lin", "lin youjia", "youjia lin"),
         setOf("苏打绿", "sodagreen"),
         setOf("鱼丁糸", "oaeen"),
         setOf("告五人", "accusefive"),
-        setOf("毛不易", "mao buyi"),
-        setOf("周深", "zhou shen", "charlie zhou"),
-        setOf("华晨宇", "hua chenyu"),
-        setOf("张敬轩", "hins cheung"),
-        setOf("杨千嬅", "miriam yeung"),
-        setOf("容祖儿", "joey yung"),
-        setOf("古巨基", "leo ku"),
-        setOf("许嵩", "xu song", "vae"),
-        setOf("汪苏泷", "silence wang"),
-        setOf("张韶涵", "angela zhang", "angela chang"),
-        setOf("杨丞琳", "rainie yang"),
-        setOf("王心凌", "cyndi wang"),
-        setOf("徐佳莹", "lala hsu"),
-        setOf("韦礼安", "weibird", "william wei"),
-        setOf("卢广仲", "crowd lu"),
+        setOf("毛不易", "mao buyi", "buyi mao"),
+        setOf("周深", "zhou shen", "shen zhou", "charlie zhou"),
+        setOf("华晨宇", "hua chenyu", "chenyu hua"),
+        setOf("张敬轩", "hins cheung", "zhang jingxuan", "jingxuan zhang"),
+        setOf("杨千嬅", "miriam yeung", "yang qianhua", "qianhua yang"),
+        setOf("容祖儿", "joey yung", "rong zuer", "zuer rong"),
+        setOf("古巨基", "leo ku", "gu juji", "juji gu"),
+        setOf("许嵩", "xu song", "song xu", "vae"),
+        setOf("汪苏泷", "silence wang", "wang sulong", "sulong wang"),
+        setOf("张韶涵", "angela zhang", "angela chang", "zhang shaohan", "shaohan zhang"),
+        setOf("杨丞琳", "rainie yang", "yang chenglin", "chenglin yang"),
+        setOf("王心凌", "cyndi wang", "wang xinling", "xinling wang"),
+        setOf("徐佳莹", "lala hsu", "xu jiaying", "jiaying xu"),
+        setOf("韦礼安", "weibird", "william wei", "wei lian"),
+        setOf("卢广仲", "crowd lu", "lu guangzhong"),
         setOf("落日飞车", "sunset rollercoaster"),
         setOf("草东没有派对", "no party for cao dong"),
         setOf("万能青年旅店", "omnipotent youth society"),
-        setOf("张杰", "jason zhang"),
-        setOf("李宇春", "chris lee"),
-        setOf("张靓颖", "jane zhang"),
-        setOf("周笔畅", "bibi zhou"),
-        setOf("刘若英", "rene liu"),
-        setOf("郑秀文", "sammi cheng"),
-        setOf("谢霆锋", "nicholas tse"),
-        setOf("梅艳芳", "anita mui"),
-        setOf("黄家驹", "wong ka kui"),
-        setOf("罗大佑", "lo ta yu"),
-        setOf("李宗盛", "jonathan lee"),
-        setOf("伍佰", "wu bai"),
-        setOf("齐秦", "chyi chin"),
+        setOf("张杰", "jason zhang", "zhang jie", "jie zhang"),
+        setOf("李宇春", "chris lee", "li yuchun", "yuchun li"),
+        setOf("张靓颖", "jane zhang", "zhang liangying", "liangying zhang"),
+        setOf("周笔畅", "bibi zhou", "zhou bichang", "bichang zhou"),
+        setOf("刘若英", "rene liu", "liu ruoying", "ruoying liu"),
+        setOf("郑秀文", "sammi cheng", "zheng xiuwen", "xiuwen zheng"),
+        setOf("谢霆锋", "nicholas tse", "xie tingfeng", "tingfeng xie"),
+        setOf("梅艳芳", "anita mui", "mei yanfang"),
+        setOf("黄家驹", "wong ka kui", "huang jiaju"),
+        setOf("罗大佑", "lo ta yu", "luo dayou", "dayou luo"),
+        setOf("李宗盛", "jonathan lee", "li zongsheng", "zongsheng li"),
+        setOf("伍佰", "wu bai", "bai wu"),
+        setOf("齐秦", "chyi chin", "qi qin", "qin qi"),
         setOf("动力火车", "power station"),
         setOf("飞儿乐团", "f i r", "fir"),
-        setOf("潘玮柏", "will pan", "wilber pan"),
-        setOf("吴克群", "kenji wu"),
-        setOf("胡彦斌", "tiger hu"),
-        setOf("魏如萱", "waa wei"),
-        setOf("艾怡良", "eve ai"),
-        setOf("郁可唯", "yisa yu"),
-        setOf("袁娅维", "tia ray"),
-        setOf("谭维维", "sitar tan"),
-        setOf("陈粒", "chen li"),
-        setOf("赵雷", "zhao lei"),
-        setOf("朴树", "pu shu"),
-        setOf("许巍", "xu wei"),
-        setOf("汪峰", "wang feng"),
-        setOf("那英", "na ying"),
-        setOf("韩红", "han hong"),
-        setOf("陈绮贞", "cheer chen"),
+        setOf("潘玮柏", "will pan", "wilber pan", "pan weibo", "weibo pan"),
+        setOf("吴克群", "kenji wu", "wu kequn", "kequn wu"),
+        setOf("胡彦斌", "tiger hu", "hu yanbin", "yanbin hu"),
+        setOf("魏如萱", "waa wei", "wei ruxuan", "ruxuan wei"),
+        setOf("艾怡良", "eve ai", "ai yiliang"),
+        setOf("郁可唯", "yisa yu", "yu kewei", "kewei yu"),
+        setOf("袁娅维", "tia ray", "yuan yawei", "yawei yuan"),
+        setOf("谭维维", "sitar tan", "tan weiwei", "weiwei tan"),
+        setOf("陈粒", "chen li", "li chen"),
+        setOf("赵雷", "zhao lei", "lei zhao"),
+        setOf("朴树", "pu shu", "shu pu"),
+        setOf("许巍", "xu wei", "wei xu"),
+        setOf("汪峰", "wang feng", "feng wang"),
+        setOf("那英", "na ying", "ying na"),
+        setOf("韩红", "han hong", "hong han"),
+        setOf("陈绮贞", "cheer chen", "chen qizhen", "qizhen chen"),
         setOf("张悬", "deserts chang", "anpu", "安溥"),
-        setOf("方大同", "khalil fong"),
-        setOf("萧敬腾", "jam hsiao"),
-        setOf("萧亚轩", "elva hsiao"),
-        setOf("光良", "michael wong"),
-        setOf("品冠", "victor wong"),
-        setOf("范玮琪", "christine fan", "fanfan"),
-        setOf("郭静", "claire kuo"),
-        setOf("张信哲", "jeff chang"),
-        setOf("周华健", "emil chau", "wakin chau"),
-        setOf("任贤齐", "richie jen"),
-        setOf("周传雄", "steve chou"),
-        setOf("张宇", "phil chang"),
-        setOf("陈小春", "jordan chan"),
-        setOf("郑中基", "ronald cheng"),
-        setOf("卫兰", "janice vidal"),
-        setOf("侧田", "justin lo"),
-        setOf("李克勤", "hacken lee"),
-        setOf("谭咏麟", "alan tam"),
-        setOf("林忆莲", "sandy lam"),
-        setOf("叶倩文", "sally yeh"),
-        setOf("陈慧娴", "priscilla chan"),
-        setOf("陈慧琳", "kelly chen"),
-        setOf("梁咏琪", "gigi leung"),
-        setOf("莫文蔚", "karen mok"),
-        setOf("于文文", "kelly yu"),
-        setOf("李健", "li jian"),
-        setOf("胡夏", "hu xia"),
-        setOf("颜人中", "ele yan"),
+        setOf("方大同", "khalil fong", "fang datong", "datong fang"),
+        setOf("萧敬腾", "jam hsiao", "xiao jingteng", "jingteng xiao"),
+        setOf("萧亚轩", "elva hsiao", "xiao yaxuan", "yaxuan xiao"),
+        setOf("光良", "michael wong", "guang liang"),
+        setOf("品冠", "victor wong", "pin guan"),
+        setOf("范玮琪", "christine fan", "fanfan", "fan weiqi"),
+        setOf("郭静", "claire kuo", "guo jing"),
+        setOf("张信哲", "jeff chang", "zhang xinzhe", "xinzhe zhang"),
+        setOf("周华健", "emil chau", "wakin chau", "zhou huajian", "huajian zhou"),
+        setOf("任贤齐", "richie jen", "ren xianqi", "xianqi ren"),
+        setOf("周传雄", "steve chou", "zhou chuanxiong", "chuanxiong zhou"),
+        setOf("张宇", "phil chang", "zhang yu", "yu zhang"),
+        setOf("陈小春", "jordan chan", "chen xiaochun"),
+        setOf("郑中基", "ronald cheng", "zheng zhongji"),
+        setOf("卫兰", "janice vidal", "wei lan"),
+        setOf("侧田", "justin lo", "ce tian"),
+        setOf("李克勤", "hacken lee", "li keqin", "keqin li"),
+        setOf("谭咏麟", "alan tam", "tan yonglin", "yonglin tan"),
+        setOf("林忆莲", "sandy lam", "lin yilian", "yilian lin"),
+        setOf("叶倩文", "sally yeh", "ye qianwen"),
+        setOf("陈慧娴", "priscilla chan", "chen huixian"),
+        setOf("陈慧琳", "kelly chen", "chen huilin", "huilin chen"),
+        setOf("梁咏琪", "gigi leung", "liang yongqi", "yongqi liang"),
+        setOf("于文文", "kelly yu", "yu wenwen", "wenwen yu"),
+        setOf("李健", "li jian", "jian li"),
+        setOf("胡夏", "hu xia", "xia hu"),
+        setOf("郭顶", "guo ding", "ding guo"),
+        setOf("颜人中", "ele yan", "yan renzhong"),
     )
 
     private val ARTIST_ALIAS_INDEX: Map<String, Set<String>> by lazy {
@@ -283,7 +283,7 @@ object TextNormalizer {
     fun splitArtists(raw: String): List<String> {
         if (raw.isBlank()) return emptyList()
         return raw.split(ARTIST_SPLIT_REGEX)
-            .map(String::trim)
+            .map { part -> part.trim().trim('(', ')', '（', '）', '[', ']', '【', '】').trim() }
             .filter(String::isNotBlank)
             .distinctBy { compact(it, stripBrackets = false) }
     }
@@ -329,6 +329,37 @@ object TextNormalizer {
     fun containsCjk(raw: String): Boolean =
         raw.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.HAN }
 
+    fun containsLatin(raw: String): Boolean =
+        raw.any { Character.UnicodeScript.of(it.code) == Character.UnicodeScript.LATIN }
+
+    /**
+     * 判断两个艺人名是否分属完全不同的书写体系（一侧纯中文/汉字、另一侧纯拉丁字母）。
+     */
+    fun isCrossScriptCjkAndLatin(left: String, right: String): Boolean {
+        val leftCjk = containsCjk(left)
+        val leftLatin = containsLatin(left)
+        val rightCjk = containsCjk(right)
+        val rightLatin = containsLatin(right)
+        return (leftCjk && !leftLatin && rightLatin && !rightCjk) ||
+            (leftLatin && !leftCjk && rightCjk && !rightLatin)
+    }
+
+    /**
+     * 判断两个艺人名是否命中了“已知但互不相同的两个双语艺人组”（如 周杰伦 vs JJ Lin）。
+     * 用于在跨语种场景中依然严格阻断真正的不同歌手冲突。
+     */
+    fun areKnownDifferentBilingualArtists(left: String, right: String): Boolean {
+        if (areBilingualArtistAliases(left, right)) return false
+        val leftGroups = extractAliases(left)
+            .map { it.replace(" ", "") }
+            .mapNotNull { ARTIST_ALIAS_INDEX[it] }
+        val rightGroups = extractAliases(right)
+            .map { it.replace(" ", "") }
+            .mapNotNull { ARTIST_ALIAS_INDEX[it] }
+        if (leftGroups.isEmpty() || rightGroups.isEmpty()) return false
+        return leftGroups.none { lg -> rightGroups.any { rg -> lg == rg } }
+    }
+
     fun containsJapaneseKana(raw: String): Boolean =
         raw.any {
             val script = Character.UnicodeScript.of(it.code)
@@ -370,13 +401,27 @@ object TextNormalizer {
     }
 
     /**
-     * 艺人专用相似度：支持 OpenCC 繁简归一化 + 跨地区中英文双语艺名等价。
+     * 艺人专用相似度：支持 OpenCC 繁简归一化 + 跨地区中英文/罗马化双语艺名等价 + 拉丁语序反转匹配（如 Yanzi Sun <-> Sun Yanzi）。
      */
     fun artistNameSimilarity(left: String?, right: String?): Double {
         if (left.isNullOrBlank() && right.isNullOrBlank()) return 1.0
         if (left.isNullOrBlank() || right.isNullOrBlank()) return 0.0
         if (areBilingualArtistAliases(left, right)) return 0.98
+        if (isReversedLatinNameMatch(left, right)) return 0.96
         return similarity(left, right)
+    }
+
+    /**
+     * 识别拉丁化人名姓氏/名字顺序反转（如 "Yanzi Sun" <-> "Sun Yanzi"、"Ronghao Li" <-> "Li Ronghao"）。
+     * 仅在两侧均为纯拉丁字母且包含 2–3 个长度 >= 2 的词元、且词元集合完全一致时生效，避免误合并不同歌手。
+     */
+    private fun isReversedLatinNameMatch(left: String, right: String): Boolean {
+        if (containsCjk(left) || containsCjk(right)) return false
+        val lTokens = normalize(left, stripBrackets = true).split(' ').filter(String::isNotBlank)
+        val rTokens = normalize(right, stripBrackets = true).split(' ').filter(String::isNotBlank)
+        if (lTokens.size !in 2..3 || lTokens.size != rTokens.size) return false
+        if (lTokens.any { it.length < 2 } || rTokens.any { it.length < 2 }) return false
+        return lTokens.toSet() == rTokens.toSet()
     }
 
     private fun coreSimilarity(normLeft: String, normRight: String): Double {
