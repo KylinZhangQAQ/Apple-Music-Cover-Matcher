@@ -477,16 +477,25 @@ class SpwCoverDisplayAdapter(
                 }
             }
 
-            // Diagnostic Hook: PlaybackMonitorKt.updateImageBitmap(PlaybackMonitor, RefCountedImageBitmap[, String])
-            // 兼容 SPW 1.19.x（2 参）与 SPW 1.20+（3 参，新增 sourceId）。
-            // 仅在宿主出现竞态 null 封面时抑制覆盖，并记录底栏/主界面位图流状态。
+            // PlaybackMonitorKt.updateImageBitmap Hook：
+            // 兼容 SPW 1.19.x（2 参）、SPW 1.20.x（3 参，新增 sourceId）与 SPW 1.21.0+（4 参，新增 isResize: Boolean）。
+            // 拦截宿主竞态 null 封面与迟到的内嵌封面写入，同步驱动底栏迷你播放条与原生主播放页位图流。
             runCatching {
                 val monitorKt = Class.forName(
                     "com.xuncorp.voxzen.service.PlaybackMonitorKt",
                     false,
                     targets.hostClassLoader,
                 )
-                val updateMethod = findUpdateImageBitmapMethod(monitorKt) ?: return@runCatching
+                val updateMethod = findUpdateImageBitmapMethod(monitorKt)
+                if (updateMethod == null) {
+                    val available = monitorKt.declaredMethods
+                        .filter { it.name == "updateImageBitmap" }
+                        .joinToString("; ") { m ->
+                            "${m.name}(${m.parameterTypes.joinToString(",") { it.simpleName }})"
+                        }
+                    logger.warn(TAG, "未找到兼容的 PlaybackMonitorKt.updateImageBitmap 签名，底栏/主界面位图同步未启用；现有签名: $available")
+                    return@runCatching
+                }
                 val handle = WorkshopApi.hookRegistrar.hookMethod(
                     className = updateMethod.declaringClass.name,
                     methodName = updateMethod.name,
@@ -633,8 +642,12 @@ class SpwCoverDisplayAdapter(
                     },
                 )
                 handles += handle
+                logger.info(
+                    TAG,
+                    "已注册 PlaybackMonitor.updateImageBitmap(${updateMethod.parameterCount}p) 封面同步 Hook",
+                )
             }.onFailure { error ->
-                logger.debug(TAG, "PlaybackMonitor.updateImageBitmap 诊断 Hook 未启用: ${error.message}")
+                logger.warn(TAG, "PlaybackMonitor.updateImageBitmap 封面同步 Hook 未启用: ${error.message}")
             }
 
             // Hook 2: WorkshopApi.library.getCoverById(String) -> CompletionStage<ByteArray?>
@@ -1087,15 +1100,11 @@ class SpwCoverDisplayAdapter(
                         sharedCache.javaClass.getMethod("onSourceChanged", refClass).invoke(sharedCache, monitorRef)
                     }
                 }
-                // 3. 推送独立的 monitorRef 到 PlaybackMonitor（主播放页 + 底部播放器栏）
+                // 3. 推送独立的 monitorRef 到 PlaybackMonitor（主播放页 + 底部迷你播放条）
                 update.trySetAccessible()
                 PUSHING_OWN_COVER.set(true)
                 try {
-                    if (update.parameterCount == 3) {
-                        update.invoke(null, monitor, monitorRef, track?.id)
-                    } else {
-                        update.invoke(null, monitor, monitorRef)
-                    }
+                    invokeUpdateImageBitmap(update, monitor, monitorRef, track?.id)
                 } finally {
                     PUSHING_OWN_COVER.remove()
                 }
@@ -1254,16 +1263,18 @@ class SpwCoverDisplayAdapter(
     }
 
     /**
-     * 在宿主 PlaybackService.imageBitmapOwnerLock 保护下，将新的 RefCountedImageBitmap 写入
-     * PlaybackService.imageBitmapOwner，并安全关闭旧 owner（引用计数归零后由宿主自动释放底层 Skia 内存）。
+     * 将新的 RefCountedImageBitmap 写入 PlaybackService.imageBitmapOwner（SPW 1.20 使用 imageBitmapOwnerLock，
+     * SPW 1.21+ 移除该锁字段后回退至 service 实例同步），并安全关闭旧 owner。
      */
     private fun syncPlaybackServiceImageBitmapOwner(loader: ClassLoader, newOwner: Any): Boolean =
         runCatching {
             val service = resolvePlaybackServiceInstance(loader) ?: return false
             val serviceClass = service.javaClass
-            val lockField = serviceClass.getDeclaredField("imageBitmapOwnerLock").apply { trySetAccessible() }
+            val lockField = serviceClass.declaredFields
+                .firstOrNull { it.name == "imageBitmapOwnerLock" }
+                ?.apply { trySetAccessible() }
             val ownerField = serviceClass.getDeclaredField("imageBitmapOwner").apply { trySetAccessible() }
-            val lock = lockField.get(service) ?: service
+            val lock = lockField?.get(service) ?: service
             val oldOwner: Any?
             synchronized(lock) {
                 oldOwner = ownerField.get(service)
@@ -1587,14 +1598,38 @@ class SpwCoverDisplayAdapter(
         return decoded
     }
 
-    private fun findUpdateImageBitmapMethod(monitorKt: Class<*>): Method? {
+    internal fun findUpdateImageBitmapMethod(monitorKt: Class<*>): Method? {
         val candidates = monitorKt.declaredMethods.filter { method ->
             Modifier.isStatic(method.modifiers) &&
+                !method.isBridge &&
+                !method.isSynthetic &&
                 method.name == "updateImageBitmap" &&
-                (method.parameterCount == 3 || method.parameterCount == 2)
+                when (method.parameterCount) {
+                    4 -> {
+                        val fourth = method.parameterTypes[3]
+                        fourth == Boolean::class.javaPrimitiveType || fourth == Boolean::class.javaObjectType
+                    }
+                    3, 2 -> true
+                    else -> false
+                }
         }
-        return candidates.firstOrNull { it.parameterCount == 3 }
+        return candidates.firstOrNull { it.parameterCount == 4 }
+            ?: candidates.firstOrNull { it.parameterCount == 3 }
             ?: candidates.firstOrNull { it.parameterCount == 2 }
+    }
+
+    internal fun invokeUpdateImageBitmap(
+        update: Method,
+        monitor: Any,
+        monitorRef: Any?,
+        sourceId: String?,
+        isResize: Boolean = false,
+    ) {
+        when (update.parameterCount) {
+            4 -> update.invoke(null, monitor, monitorRef, sourceId, isResize)
+            3 -> update.invoke(null, monitor, monitorRef, sourceId)
+            else -> update.invoke(null, monitor, monitorRef)
+        }
     }
 
     /**
