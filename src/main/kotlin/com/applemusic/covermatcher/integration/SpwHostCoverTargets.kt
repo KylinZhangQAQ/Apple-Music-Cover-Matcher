@@ -41,6 +41,7 @@ class SpwHostCoverTargets(
     val tagParserReadImageBytes: List<Method> = emptyList(),
     val hostClassLoader: ClassLoader = SpwHostCoverTargets::class.java.classLoader,
     val audioCoverImageMethod: Method? = null,
+    val loadAudioCoverMethod: Method? = null,
     val audioCoverGetVriMethod: Method? = null,
     val listCoverCallSites: List<ListCoverCallSite> = emptyList(),
     val supportsMethodHookReturnOverride: Boolean = true,
@@ -116,8 +117,9 @@ class SpwHostCoverTargets(
             }
             if (audioCoverImageMethod != null && audioCoverGetVriMethod != null) {
                 val roles = listCoverCallSites.joinToString(", ") { it.role }
+                val loadSuffix = if (loadAudioCoverMethod != null) " + LoadAudioCover(无defaultMask统一入口)" else ""
                 add(
-                    "列表/专辑封面统一入口已就绪: ${audioCoverImageMethod.declaringClass.name}.${audioCoverImageMethod.name}" +
+                    "列表/专辑封面统一入口已就绪: ${audioCoverImageMethod.declaringClass.name}.${audioCoverImageMethod.name}$loadSuffix" +
                         if (roles.isNotBlank()) " (已确认调用方: $roles)" else "",
                 )
             }
@@ -141,6 +143,7 @@ class SpwHostCoverTargets(
         private const val AUDIO_COVER_IMAGE_KT_CLASS = "com.xuncorp.voxzen.image.AudioCoverImageKt"
         private const val AUDIO_COVER_IMAGE_KT_INTERNAL = "com/xuncorp/voxzen/image/AudioCoverImageKt"
         private const val AUDIO_COVER_IMAGE_METHOD = "AudioCoverImage"
+        private const val LOAD_AUDIO_COVER_METHOD = "LoadAudioCover"
         private const val TRACK_ITEM_TRACE = "com.xuncorp.voxzen.ui.screen.track.TrackItem"
         private const val ALBUM_COVER_TRACE = "com.xuncorp.voxzen.ui.screen.artist.AlbumCover"
         private const val ALBUM_TITLE_TRACE = "com.xuncorp.voxzen.ui.screen.album.AlbumTitle"
@@ -256,8 +259,9 @@ class SpwHostCoverTargets(
                 null
             }
 
-            // 5. Discover AudioCoverImage list/album cover call sites (TrackItem / AlbumCover / AlbumContentScreen)
+            // 5. Discover AudioCoverImage / LoadAudioCover list/album cover call sites (TrackItem / AlbumCover / AlbumContentScreen)
             var audioCoverImageMethod: Method? = null
+            var loadAudioCoverMethod: Method? = null
             var audioCoverGetVriMethod: Method? = null
             var listCoverCallSites: List<ListCoverCallSite> = emptyList()
             if (tagParserClass != null) {
@@ -273,6 +277,15 @@ class SpwHostCoverTargets(
                         Modifier.isStatic(method.modifiers) &&
                             method.name == AUDIO_COVER_IMAGE_METHOD &&
                             method.parameterCount == 9 &&
+                            method.parameterTypes.firstOrNull() == audioCoverClass
+                    }?.apply { trySetAccessible() }
+                    // SPW 1.21.0+ 在 AudioCoverImage 内解析完默认参数后调用 8 参数无 defaultMask 的 LoadAudioCover：
+                    // 当 AlbumContentScreen / AlbumCover 以 defaultMask=4 调用 AudioCoverImage 时，replaceComposable
+                    // 会被宿主 WorkshopUiHookTransformer 跳过；而拦截无 defaultMask 的 LoadAudioCover 可 100% 稳定覆盖专辑详情页、专辑列表与歌曲列表。
+                    loadAudioCoverMethod = audioCoverImageKtClass.declaredMethods.firstOrNull { method ->
+                        Modifier.isStatic(method.modifiers) &&
+                            method.name == LOAD_AUDIO_COVER_METHOD &&
+                            method.parameterCount == 8 &&
                             method.parameterTypes.firstOrNull() == audioCoverClass
                     }?.apply { trySetAccessible() }
                     if (audioCoverImageMethod != null && audioCoverGetVriMethod != null) {
@@ -303,6 +316,7 @@ class SpwHostCoverTargets(
                 tagParserReadImageBytes = tagParserByteMethods,
                 hostClassLoader = hostClassLoader,
                 audioCoverImageMethod = audioCoverImageMethod,
+                loadAudioCoverMethod = loadAudioCoverMethod,
                 audioCoverGetVriMethod = audioCoverGetVriMethod,
                 listCoverCallSites = listCoverCallSites,
                 supportsMethodHookReturnOverride = supportsReturnOverride,

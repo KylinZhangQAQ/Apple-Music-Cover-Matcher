@@ -19,6 +19,7 @@ import androidx.compose.ui.Modifier as ComposeModifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toComposeImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import com.applemusic.covermatcher.diagnostics.PluginLogger
 import com.applemusic.covermatcher.domain.TrackIdentity
 import com.xuncorp.spw.workshop.api.PlaybackExtensionPoint.MediaItem
@@ -679,55 +680,37 @@ class SpwCoverDisplayAdapter(
             }
 
             // Hook 3: 曲库歌曲列表 / 搜索列表 / 歌单列表 / 专辑卡片 / 专辑详情头图 (AudioCoverImage)
-            // - TrackItem 调用 AudioCoverImage 时省略了 contentScale（defaultMask=16），SPW WorkshopUiHookTransformer
-            //   会在 defaultMask!=0 时跳过 replaceComposable，但会无条件执行 afterComposable；
-            //   且 TrackItem 中 AudioCoverImage 位于 Box 内，因此对 TrackItem 注册 afterComposable，
-            //   使用完全相同的 48.dp + 4.dp 圆角裁切 modifier 像素级覆盖绘制插件封面，未匹配/解码中零额外绘制。
-            // - AlbumCover 与 AlbumContentScreen 显式传参（defaultMask=0），使用 replaceComposable 替换绘制。
+            // - SPW 1.21.0+ 起，TrackItem(defaultMask=20)、AlbumCover(defaultMask=4) 与 AlbumContentScreen(defaultMask=4)
+            //   均以非零 defaultMask 调用 AudioCoverImage，SPW WorkshopUiHookTransformer 会在 defaultMask!=0 时静默跳过
+            //   replaceComposable，但会无条件执行 afterComposable。
+            // - 因此三个调用点统一注册官方 afterComposable：
+            //   * TrackItem / AlbumCover 位于 Box 内：直接使用原 modifier 像素级覆盖绘制；
+            //   * AlbumContentScreen 位于 Row 内：通过 layout(0, placeable.height) { placeRelative(-width, 0, zIndex=1f) }
+            //     零占位向左对齐覆盖在原 AudioCoverImage 之上，不挤压后续 Spacer/标题栏且同时兼容 SPW 1.19.3 / 1.20.0 / 1.21.0+。
             val audioCoverImageMethod = targets.audioCoverImageMethod
             val audioCoverGetVriMethod = targets.audioCoverGetVriMethod
             if (audioCoverImageMethod != null && audioCoverGetVriMethod != null) {
                 targets.listCoverCallSites.forEach { site ->
                     runCatching {
-                        val isTrackItem = site.role == ROLE_TRACK_ITEM
-                        val handle = if (isTrackItem) {
-                            WorkshopApi.hookRegistrar.afterComposable(
-                                className = site.ownerClass,
-                                methodName = site.methodName,
-                                inClass = site.callerClass,
-                                parameterTypes = null,
-                                priority = 35,
-                                content = object : ComposableHook() {
-                                    @Composable
-                                    override fun Content(call: UiHookCall) {
-                                        RenderTrackItemCoverOverlay(
-                                            call = call,
-                                            site = site,
-                                            audioCoverGetVriMethod = audioCoverGetVriMethod,
-                                        )
-                                    }
-                                },
-                            )
-                        } else {
-                            WorkshopApi.hookRegistrar.replaceComposable(
-                                className = site.ownerClass,
-                                methodName = site.methodName,
-                                inClass = site.callerClass,
-                                parameterTypes = null,
-                                priority = 35,
-                                content = object : ComposableHook() {
-                                    @Composable
-                                    override fun Content(call: UiHookCall) {
-                                        RenderListOrAlbumCover(
-                                            call = call,
-                                            site = site,
-                                            audioCoverImageMethod = audioCoverImageMethod,
-                                            audioCoverGetVriMethod = audioCoverGetVriMethod,
-                                        )
-                                    }
-                                },
-                            )
-                        }
+                        val isAlbumDetailRow = site.role == ROLE_ALBUM_CONTENT_SCREEN
+                        val handle = WorkshopApi.hookRegistrar.afterComposable(
+                            className = site.ownerClass,
+                            methodName = site.methodName,
+                            inClass = site.callerClass,
+                            parameterTypes = null,
+                            priority = 35,
+                            content = object : ComposableHook() {
+                                @Composable
+                                override fun Content(call: UiHookCall) {
+                                    RenderCoverOverlay(
+                                        call = call,
+                                        site = site,
+                                        audioCoverGetVriMethod = audioCoverGetVriMethod,
+                                        overlayPreviousRowSibling = isAlbumDetailRow,
+                                    )
+                                }
+                            },
+                        )
                         handles += handle
                         listCoverHookCount++
                     }.onFailure { error ->
@@ -805,7 +788,8 @@ class SpwCoverDisplayAdapter(
         coverHashCache.clear()
         failedCoverIdentities.clear()
         inFlightListDecodes.clear()
-        liveCoverRevision++
+        bumpLiveCoverRevisionOnUiThread()
+        invalidateHostCompositions()
         requestHostCoverRefresh(pushReason = "COVER_CACHE_INVALIDATED", forcePush = true)
         amllCompatBridge.onCoverStateChanged(
             trackId = currentTrack?.id,
@@ -820,7 +804,7 @@ class SpwCoverDisplayAdapter(
      * 曲库同步完成后调用，通知已渲染的列表/专辑缩略图组件按最新专辑键重新求值。
      */
     fun notifyLibraryMappingsSynced() {
-        liveCoverRevision++
+        bumpLiveCoverRevisionOnUiThread()
         amllCompatBridge.onCoverStateChanged(
             trackId = currentTrack?.id,
             songPath = currentTrack?.path,
@@ -1387,24 +1371,26 @@ class SpwCoverDisplayAdapter(
     }
 
     @Composable
-    private fun RenderTrackItemCoverOverlay(
+    private fun RenderCoverOverlay(
         call: UiHookCall,
         site: SpwHostCoverTargets.ListCoverCallSite,
         audioCoverGetVriMethod: Method,
+        overlayPreviousRowSibling: Boolean,
     ) {
         val revision = liveCoverRevision
         val audioCover = call.arguments.getOrNull(0)
         val songPath = remember(audioCover) {
             extractAudioCoverPath(audioCover, audioCoverGetVriMethod)
         }
-        val resolvedFile = remember(songPath, revision) {
-            resolveListCoverFile(songPath = songPath, preferThumbnail = true)
+        val preferThumbnail = site.role == ROLE_TRACK_ITEM
+        val resolvedFile = remember(songPath, revision, preferThumbnail) {
+            resolveListCoverFile(songPath = songPath, preferThumbnail = preferThumbnail)
         }
         val entryCounter = listEntryLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
         if (entryCounter.getAndIncrement() < 12) {
             logger.debug(
                 TAG,
-                "TrackItemCoverOverlay(${site.role}): args=${call.arguments.size} " +
+                "CoverOverlay(${site.role}): args=${call.arguments.size} " +
                     "path=$songPath resolved=${resolvedFile?.path?.fileName}",
             )
         }
@@ -1419,66 +1405,32 @@ class SpwCoverDisplayAdapter(
 
         val hitCounter = listHitLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
         if (hitCounter.getAndIncrement() < 25) {
-            logger.debug(TAG, "列表封面替换命中 (${site.role}): path=$songPath resolved=${resolvedFile.path}")
+            logger.debug(TAG, "列表/专辑封面替换命中 (${site.role}): path=$songPath resolved=${resolvedFile.path}")
         }
-        val modifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
+        val origModifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
+        val contentScale = if (site.role == ROLE_TRACK_ITEM) {
+            ContentScale.Crop
+        } else {
+            (call.arguments.getOrNull(4) as? ContentScale) ?: ContentScale.Crop
+        }
+        val finalModifier = if (overlayPreviousRowSibling) {
+            ComposeModifier
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    layout(0, placeable.height) {
+                        placeable.placeRelative(x = -placeable.width, y = 0, zIndex = 1f)
+                    }
+                }
+                .then(origModifier)
+        } else {
+            origModifier
+        }
         Image(
             bitmap = readyBitmap,
             contentDescription = null,
-            modifier = modifier,
-            contentScale = ContentScale.Crop,
+            modifier = finalModifier,
+            contentScale = contentScale,
         )
-    }
-
-    @Composable
-    private fun RenderListOrAlbumCover(
-        call: UiHookCall,
-        site: SpwHostCoverTargets.ListCoverCallSite,
-        audioCoverImageMethod: Method,
-        audioCoverGetVriMethod: Method,
-    ) {
-        val revision = liveCoverRevision
-        val audioCover = call.arguments.getOrNull(0)
-        val songPath = remember(audioCover) {
-            extractAudioCoverPath(audioCover, audioCoverGetVriMethod)
-        }
-        val resolvedFile = remember(songPath, revision) {
-            resolveListCoverFile(songPath = songPath, preferThumbnail = false)
-        }
-        val entryCounter = listEntryLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
-        if (entryCounter.getAndIncrement() < 12) {
-            logger.debug(
-                TAG,
-                "RenderListOrAlbumCover(${site.role}): args=${call.arguments.size} " +
-                    "path=$songPath resolved=${resolvedFile?.path?.fileName}",
-            )
-        }
-
-        if (resolvedFile == null) {
-            InvokeOriginalAudioCoverImage(call, audioCoverImageMethod)
-            return
-        }
-
-        val readyBitmap = rememberListCoverBitmap(
-            resolvedFile = resolvedFile,
-            decodeSizePx = site.decodeSizePx,
-        )
-        if (readyBitmap != null) {
-            val hitCounter = listHitLogBudgetByCategory.computeIfAbsent(site.role) { AtomicInteger(0) }
-            if (hitCounter.getAndIncrement() < 25) {
-                logger.debug(TAG, "专辑封面替换命中 (${site.role}): path=$songPath resolved=${resolvedFile.path}")
-            }
-            val modifier = (call.arguments.getOrNull(3) as? ComposeModifier) ?: ComposeModifier
-            val contentScale = (call.arguments.getOrNull(4) as? ContentScale) ?: ContentScale.Crop
-            Image(
-                bitmap = readyBitmap,
-                contentDescription = null,
-                modifier = modifier,
-                contentScale = contentScale,
-            )
-        } else {
-            InvokeOriginalAudioCoverImage(call, audioCoverImageMethod)
-        }
     }
 
     private fun resolveListCoverFile(songPath: String?, preferThumbnail: Boolean): ResolvedCoverFile? {
@@ -1765,7 +1717,7 @@ class SpwCoverDisplayAdapter(
     }
 
     private fun bumpLiveCoverRevisionOnUiThread() {
-        if (SwingUtilities.isEventDispatchThread()) {
+        if (SwingUtilities.isEventDispatchThread() || java.awt.GraphicsEnvironment.isHeadless()) {
             liveCoverRevision++
         } else {
             SwingUtilities.invokeLater { liveCoverRevision++ }
@@ -1805,6 +1757,8 @@ class SpwCoverDisplayAdapter(
     companion object {
         private const val TAG = "CoverDisplayAdapter"
         private const val ROLE_TRACK_ITEM = "TrackItem"
+        private const val ROLE_ALBUM_COVER = "AlbumCover"
+        private const val ROLE_ALBUM_CONTENT_SCREEN = "AlbumContentScreen"
         private const val DEFAULT_DECODE_SIZE = 1024
         private const val MIN_DECODE_SIZE = 64
         private const val MAX_DECODE_SIZE = 2048
