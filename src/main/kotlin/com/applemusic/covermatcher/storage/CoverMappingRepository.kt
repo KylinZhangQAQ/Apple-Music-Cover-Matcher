@@ -903,6 +903,88 @@ class CoverMappingRepository(
         )
     }
 
+    /**
+     * 根据受影响的专辑键、曲目指纹或显式 trackId，反查所有关联的 SPW trackId 集合，
+     * 供统一封面变更通知向第三方兼容桥接精准广播失效范围。
+     */
+    fun resolveAffectedTrackIds(
+        albumKeys: Collection<String> = emptyList(),
+        trackFingerprints: Collection<String> = emptyList(),
+        explicitTrackIds: Collection<String> = emptyList(),
+    ): Set<String> {
+        val result = LinkedHashSet<String>()
+        explicitTrackIds.forEach { id ->
+            val clean = id.trim()
+            if (clean.isNotBlank()) result += clean
+        }
+        val albumSet = albumKeys.asSequence().map(String::trim).filter(String::isNotBlank).toSet()
+        if (albumSet.isNotEmpty()) {
+            for ((spwId, albumKey) in albumKeyBySpwId) {
+                if (albumKey in albumSet && spwId.isNotBlank()) {
+                    result += spwId
+                }
+            }
+        }
+        val fpSet = trackFingerprints.asSequence().map(String::trim).filter(String::isNotBlank).toSet()
+        if (fpSet.isNotEmpty()) {
+            for ((spwId, fp) in fingerprintBySpwId) {
+                if (fp in fpSet && spwId.isNotBlank()) {
+                    result += spwId
+                }
+            }
+            for (fp in fpSet) {
+                trackOverrideByFingerprint[fp]?.spwTrackId?.takeIf(String::isNotBlank)?.let { result += it }
+                excludedByFingerprint[fp]?.spwTrackId?.takeIf(String::isNotBlank)?.let { result += it }
+            }
+        }
+        return result
+    }
+
+    /**
+     * 返回当前所有已生效独立封面（单曲覆盖优先于专辑默认）的 SPW trackId -> 映射最新更新时间（epoch ms）。
+     * 已排除用户主动删除的曲目。
+     */
+    fun resolveEffectiveTrackCoverUpdatedAt(): Map<String, Long> {
+        val result = LinkedHashMap<String, Long>()
+        val allKnownTrackIds = LinkedHashSet<String>()
+        allKnownTrackIds.addAll(fingerprintBySpwId.keys)
+        allKnownTrackIds.addAll(albumKeyBySpwId.keys)
+        allKnownTrackIds.addAll(trackOverrideBySpwId.keys)
+
+        for (spwId in allKnownTrackIds) {
+            if (spwId.isBlank()) continue
+            if (isTrackExcludedResolved(spwId, emptyList())) continue
+            val overrideMapping = trackOverrideBySpwId[spwId]
+                ?: fingerprintBySpwId[spwId]?.let { trackOverrideByFingerprint[it] }
+            if (overrideMapping != null) {
+                result[spwId] = overrideMapping.updatedAtEpochMs
+                continue
+            }
+            val albumKey = albumKeyBySpwId[spwId]
+            val albumMapping = albumKey?.let { albumDefaultByKey[it] }
+            if (albumMapping != null) {
+                result[spwId] = albumMapping.updatedAtEpochMs
+            }
+        }
+        return result
+    }
+
+    /**
+     * 返回所有被用户主动删除/排除的 SPW trackId 集合。
+     */
+    fun resolveExcludedTrackIds(): Set<String> {
+        val result = LinkedHashSet<String>()
+        for (spwId in excludedBySpwId.keys) {
+            if (spwId.isNotBlank()) result += spwId
+        }
+        for ((spwId, fp) in fingerprintBySpwId) {
+            if (spwId.isNotBlank() && excludedByFingerprint.containsKey(fp)) {
+                result += spwId
+            }
+        }
+        return result
+    }
+
     private fun cleanupOrphanFiles(orphans: List<CoverAsset>) {
         if (orphans.isEmpty()) return
         val remainingRels = database.loadAllAssets().map { it.relativePath }.toSet()

@@ -73,6 +73,13 @@ object PluginRuntime {
             logger = logger,
         )
 
+        val saltArtistCompatBridge = SaltArtistCompatBridge(
+            dataRoot = dataRoot,
+            logger = logger,
+        ).also { bridge ->
+            coverResolver.addDetailedChangeListener(bridge)
+        }
+
         val searchProvider = AppleMusicSearchProvider(
             searchCache = searchCache,
             logger = logger,
@@ -86,8 +93,14 @@ object PluginRuntime {
         val settingsStore = PluginSettingsStore(
             configManager = runCatching { WorkshopApi.manager.createConfigManager() }.getOrNull(),
             onSettingsApplied = { updated ->
+                val overrideChanged = displayAdapter.isOverrideEnabled() != updated.overrideMainPlayerCover
                 displayAdapter.setOverrideEnabled(updated.overrideMainPlayerCover)
-                coverResolver.invalidateCache("settings-updated")
+                if (overrideChanged) {
+                    coverResolver.invalidateCache(
+                        reason = "override-toggled",
+                        isFullInvalidation = true,
+                    )
+                }
                 displayAdapter.setAmllCompatModeEnabled(updated.amllCompatModeEnabled)
                 searchProvider.preferredStorefront = updated.preferredStorefront
                 searchProvider.optionalDeveloperToken = updated.optionalDeveloperToken
@@ -99,9 +112,13 @@ object PluginRuntime {
             fileStore = fileStore,
             repository = repository,
             logger = logger,
-            onMappingMutated = {
+            onMappingMutatedWithTracks = { reason, affectedTrackIds ->
                 UiImageMemoryCache.clear()
-                coverResolver.invalidateCache("cover-mapping-mutated")
+                coverResolver.invalidateCache(
+                    reason = reason,
+                    affectedTrackIds = affectedTrackIds,
+                    isFullInvalidation = affectedTrackIds.isEmpty(),
+                )
                 displayAdapter.invalidateCoverCache()
             },
         )
@@ -134,9 +151,13 @@ object PluginRuntime {
             repository = repository,
             settingsProvider = { settingsStore.state.value },
             logger = logger,
-            onMappingsMutated = {
+            onMappingsMutatedWithTracks = { reason, affectedTrackIds ->
                 UiImageMemoryCache.clear()
-                coverResolver.invalidateCache("batch-mappings-mutated")
+                coverResolver.invalidateCache(
+                    reason = reason,
+                    affectedTrackIds = affectedTrackIds,
+                    isFullInvalidation = affectedTrackIds.isEmpty(),
+                )
                 displayAdapter.invalidateCoverCache()
             },
         )
@@ -162,7 +183,16 @@ object PluginRuntime {
                                     triggerReason = "NEW_TRACK_SETTLED",
                                 )
                                 if (applied && displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
-                                    coverResolver.invalidateCache("auto-match-track")
+                                    val affectedIds = repository.resolveAffectedTrackIds(
+                                        albumKeys = listOfNotNull(track.identity.albumKey),
+                                        trackFingerprints = listOf(track.identity.fingerprintKey),
+                                        explicitTrackIds = listOf(track.spwTrackId),
+                                    )
+                                    coverResolver.invalidateCache(
+                                        reason = "auto-match-track",
+                                        affectedTrackIds = affectedIds,
+                                        isFullInvalidation = affectedIds.isEmpty(),
+                                    )
                                     displayAdapter.invalidateCoverCache()
                                 }
                             }
@@ -186,7 +216,16 @@ object PluginRuntime {
                                     triggerReason = "METADATA_COMPLETED",
                                 )
                                 if (applied && displayAdapter.isStillCurrentTrack(epoch, track.spwTrackId, track.path)) {
-                                    coverResolver.invalidateCache("auto-match-metadata-completed")
+                                    val affectedIds = repository.resolveAffectedTrackIds(
+                                        albumKeys = listOfNotNull(track.identity.albumKey),
+                                        trackFingerprints = listOf(track.identity.fingerprintKey),
+                                        explicitTrackIds = listOf(track.spwTrackId),
+                                    )
+                                    coverResolver.invalidateCache(
+                                        reason = "auto-match-metadata-completed",
+                                        affectedTrackIds = affectedIds,
+                                        isFullInvalidation = affectedIds.isEmpty(),
+                                    )
                                     displayAdapter.invalidateCoverCache()
                                 }
                             }
@@ -241,6 +280,15 @@ object PluginRuntime {
                         coverResolver.invalidateCache("library-synced")
                         displayAdapter.notifyLibraryMappingsSynced()
                         autoMatchService.recoverPersistedItems(tracks)
+                        // 曲库与映射索引就绪后，安全执行 Salt Artist 历史缓存一次性迁移与增量时间戳核对
+                        runCatching {
+                            saltArtistCompatBridge.reconcileHistoricalCacheOnStartup(
+                                mappedTrackUpdatedAt = repository.resolveEffectiveTrackCoverUpdatedAt(),
+                                excludedTrackIds = repository.resolveExcludedTrackIds(),
+                            )
+                        }.onFailure { err ->
+                            logger.debug("PluginRuntime", "Salt Artist 启动历史缓存核对已跳过: ${err.message}")
+                        }
                     }
                 }
                 // 曲库映射与当前播放稳定后，再请求宿主重新解码一次（已推送同曲同封面时自动去重跳过）。
@@ -282,6 +330,8 @@ object PluginRuntime {
                 playbackAdapter,
                 autoMatchService,
                 settingsStore,
+                AutoCloseable { coverResolver.removeDetailedChangeListener(saltArtistCompatBridge) },
+                saltArtistCompatBridge,
                 sharedCoverBridge,
                 displayAdapter,
                 database,

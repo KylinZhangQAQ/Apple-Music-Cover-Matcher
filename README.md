@@ -24,7 +24,7 @@
 
 1. 从本仓库的 [Releases](https://github.com/KylinZhangQAQ/apple-music-cover-matcher/releases) 下载最新 `.spmod` 插件包（或自行本地构建）。
 2. 打开 **Salt Player for Windows**（已适配 `1.21`，兼容 `1.19.0` 及以上版本）。
-3. 进入 **设置 → 创意工坊 → 模组管理 → 导入**，选择 `apple-music-cover-matcher-1.0.17.spmod` 并启用。
+3. 进入 **设置 → 创意工坊 → 模组管理 → 导入**，选择 `apple-music-cover-matcher-1.0.18.spmod` 并启用。
 4. 按提示授予插件权限：
    - **曲库读取**：扫描本地歌曲信息与识别当前播放曲目（只读，不修改文件）。
    - **类变换**：在播放器主界面、列表及专辑页显示独立封面，并在顶部栏添加工作台快捷入口。

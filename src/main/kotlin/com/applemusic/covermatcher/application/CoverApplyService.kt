@@ -23,8 +23,14 @@ class CoverApplyService(
     private val fileStore: CoverFileStore,
     private val repository: CoverMappingRepository,
     private val logger: PluginLogger? = null,
+    private val onMappingMutatedWithTracks: ((reason: String, affectedTrackIds: Set<String>) -> Unit)? = null,
     private val onMappingMutated: () -> Unit = {},
 ) {
+
+    private fun notifyMutated(reason: String, affectedTrackIds: Set<String>) {
+        onMappingMutated()
+        onMappingMutatedWithTracks?.invoke(reason, affectedTrackIds)
+    }
 
     /**
      * 下载并应用候选封面到指定作用域（专辑级默认封面 或 单曲级独立覆盖）。
@@ -116,7 +122,12 @@ class CoverApplyService(
             "成功应用独立封面 (${effectiveScope.label}): ${candidate.albumName} - ${candidate.artistName} " +
                 "[${validated.width}x${validated.height}, sha256=${validated.sha256.take(12)}]",
         )
-        onMappingMutated()
+        val affectedIds = repository.resolveAffectedTrackIds(
+            albumKeys = if (effectiveScope == CoverScope.ALBUM_DEFAULT) listOfNotNull(computedAlbumKey) else emptyList(),
+            trackFingerprints = targetTracks.map { it.identity.fingerprintKey },
+            explicitTrackIds = targetTracks.map { it.spwTrackId },
+        )
+        notifyMutated("apply-candidate", affectedIds)
         return savedAsset
     }
 
@@ -191,7 +202,12 @@ class CoverApplyService(
                 )
             }
         }
-        onMappingMutated()
+        val affectedIds = repository.resolveAffectedTrackIds(
+            albumKeys = if (effectiveScope == CoverScope.ALBUM_DEFAULT) listOfNotNull(albumKey) else emptyList(),
+            trackFingerprints = listOf(targetTrack.identity.fingerprintKey),
+            explicitTrackIds = listOf(targetTrack.spwTrackId),
+        )
+        notifyMutated("apply-local-image", affectedIds)
         return asset
     }
 
@@ -200,10 +216,11 @@ class CoverApplyService(
      * 该操作不记录用户排除状态（用于“恢复专辑默认封面”）。
      */
     fun restoreTrackToAlbumDefault(fingerprintKey: String): Boolean {
+        val affectedIds = repository.resolveAffectedTrackIds(trackFingerprints = listOf(fingerprintKey))
         val removed = repository.removeTrackOverride(fingerprintKey, recordExclusion = false)
         if (removed) {
             logger?.info("CoverApplyService", "已移除单曲覆盖 ($fingerprintKey)，恢复默认封面层级")
-            onMappingMutated()
+            notifyMutated("restore-track-default", affectedIds)
         }
         return removed
     }
@@ -213,6 +230,10 @@ class CoverApplyService(
      * 恢复原始专辑封面，且重启插件/播放器后不再自动恢复覆盖。
      */
     fun deleteTrackCoverMapping(fingerprintKey: String, fallbackTrack: LocalTrack? = null): Boolean {
+        val affectedIds = repository.resolveAffectedTrackIds(
+            trackFingerprints = listOf(fingerprintKey),
+            explicitTrackIds = listOfNotNull(fallbackTrack?.spwTrackId),
+        )
         val removed = repository.removeTrackOverride(
             fingerprintKey = fingerprintKey,
             recordExclusion = true,
@@ -220,7 +241,7 @@ class CoverApplyService(
         )
         if (removed) {
             logger?.info("CoverApplyService", "已删除单曲封面关联并持久化排除状态 ($fingerprintKey)")
-            onMappingMutated()
+            notifyMutated("delete-track-cover", affectedIds)
         }
         return removed
     }
@@ -230,6 +251,11 @@ class CoverApplyService(
      * 恢复 SPW 原始封面，重启后不再自动恢复覆盖。
      */
     fun removeAlbumDefaultCover(albumKey: String, relatedTracks: List<LocalTrack> = emptyList()): Boolean {
+        val affectedIds = repository.resolveAffectedTrackIds(
+            albumKeys = listOf(albumKey),
+            trackFingerprints = relatedTracks.map { it.identity.fingerprintKey },
+            explicitTrackIds = relatedTracks.map { it.spwTrackId },
+        )
         val removed = repository.removeAlbumMapping(
             albumKey = albumKey,
             recordExclusion = true,
@@ -237,7 +263,7 @@ class CoverApplyService(
         )
         if (removed) {
             logger?.info("CoverApplyService", "已删除专辑默认封面映射并持久化排除状态 ($albumKey)，恢复宿主原始封面")
-            onMappingMutated()
+            notifyMutated("delete-album-cover", affectedIds)
         }
         return removed
     }
@@ -248,13 +274,20 @@ class CoverApplyService(
     fun removeEffectiveCoverForTrack(track: LocalTrack, includeAlbumDefault: Boolean = false): Int {
         val fp = listOf(track.identity.fingerprintKey)
         val ak = if (includeAlbumDefault) listOfNotNull(track.identity.albumKey) else emptyList()
+        val affectedIds = repository.resolveAffectedTrackIds(
+            albumKeys = ak,
+            trackFingerprints = fp,
+            explicitTrackIds = listOf(track.spwTrackId),
+        )
         val count = repository.batchRemoveMappings(
             trackFingerprintKeys = fp,
             albumKeys = ak,
             recordExclusion = true,
             libraryTracks = listOf(track),
         )
-        if (count > 0 || repository.isTrackExcluded(track)) onMappingMutated()
+        if (count > 0 || repository.isTrackExcluded(track)) {
+            notifyMutated("restore-original-cover", affectedIds)
+        }
         return count
     }
 

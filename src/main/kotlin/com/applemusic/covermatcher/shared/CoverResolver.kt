@@ -85,6 +85,20 @@ class CoverResolver(
         fun onCoverDataChanged(revision: Long, reason: String)
     }
 
+    /**
+     * 携带受影响曲目 ID 集合的统一封面变更事件，供带私有缓存的第三方兼容桥接精准失效。
+     */
+    data class CoverChangeEvent(
+        val revision: Long,
+        val reason: String,
+        val affectedTrackIds: Set<String>,
+        val isFullInvalidation: Boolean,
+    )
+
+    fun interface DetailedChangeListener {
+        fun onCoverChanged(event: CoverChangeEvent)
+    }
+
     data class CacheStats(
         val entryCount: Int,
         val totalBytes: Long,
@@ -102,6 +116,8 @@ class CoverResolver(
     private val diskReadCounter = AtomicLong(0L)
     private val cacheHitCounter = AtomicLong(0L)
     private val listeners = CopyOnWriteArrayList<ChangeListener>()
+    private val detailedListeners = CopyOnWriteArrayList<DetailedChangeListener>()
+    private val dispatchLock = Any()
 
     private val cacheLock = Any()
     private val byteCache = LinkedHashMap<ByteCacheKey, ByteArray>(32, 0.75f, true)
@@ -115,6 +131,14 @@ class CoverResolver(
 
     fun removeChangeListener(listener: ChangeListener) {
         listeners.remove(listener)
+    }
+
+    fun addDetailedChangeListener(listener: DetailedChangeListener) {
+        detailedListeners.addIfAbsent(listener)
+    }
+
+    fun removeDetailedChangeListener(listener: DetailedChangeListener) {
+        detailedListeners.remove(listener)
     }
 
     /**
@@ -191,17 +215,44 @@ class CoverResolver(
 
     /**
      * 在映射变更、删除封面、重新匹配或切换覆盖开关时调用，确保共享数据与缓存强一致。
+     *
+     * 多线程下通过 dispatchLock 串行化 revision 递增、字节缓存清空与监听器分发，
+     * 保证订阅者按严格单调 revision 顺序接收事件，避免并发乱序覆盖。
      */
-    fun invalidateCache(reason: String = "mapping-changed"): Long {
-        val nextRev = revisionCounter.incrementAndGet()
-        synchronized(cacheLock) {
-            byteCache.clear()
-            cachedTotalBytes = 0L
+    fun invalidateCache(
+        reason: String = "mapping-changed",
+        affectedTrackIds: Collection<String> = emptySet(),
+        isFullInvalidation: Boolean = affectedTrackIds.isEmpty(),
+    ): Long {
+        val normalizedIds = if (affectedTrackIds.isEmpty()) {
+            emptySet()
+        } else {
+            affectedTrackIds.asSequence()
+                .map(String::trim)
+                .filter(String::isNotBlank)
+                .toSet()
         }
-        for (listener in listeners) {
-            runCatching { listener.onCoverDataChanged(nextRev, reason) }
+        val effectiveFull = isFullInvalidation || normalizedIds.isEmpty()
+        return synchronized(dispatchLock) {
+            val nextRev = revisionCounter.incrementAndGet()
+            synchronized(cacheLock) {
+                byteCache.clear()
+                cachedTotalBytes = 0L
+            }
+            val event = CoverChangeEvent(
+                revision = nextRev,
+                reason = reason,
+                affectedTrackIds = normalizedIds,
+                isFullInvalidation = effectiveFull,
+            )
+            for (listener in listeners) {
+                runCatching { listener.onCoverDataChanged(nextRev, reason) }
+            }
+            for (listener in detailedListeners) {
+                runCatching { listener.onCoverChanged(event) }
+            }
+            nextRev
         }
-        return nextRev
     }
 
     fun cacheStats(): CacheStats = synchronized(cacheLock) {

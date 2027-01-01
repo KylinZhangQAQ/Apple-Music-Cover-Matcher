@@ -19,8 +19,14 @@ class BatchMatchService(
     private val repository: CoverMappingRepository,
     private val settingsProvider: () -> PluginSettings,
     private val logger: PluginLogger? = null,
+    private val onMappingsMutatedWithTracks: ((reason: String, affectedTrackIds: Set<String>) -> Unit)? = null,
     private val onMappingsMutated: () -> Unit = {},
 ) {
+
+    private fun notifyBatchMutated(reason: String, affectedTrackIds: Set<String>) {
+        onMappingsMutated()
+        onMappingsMutatedWithTracks?.invoke(reason, affectedTrackIds)
+    }
     data class BatchImpactSummary(
         val selectedItemCount: Int,
         val affectedTrackCount: Int,
@@ -86,6 +92,8 @@ class BatchMatchService(
 
         val settings = settingsProvider()
         val appliedFingerprints = LinkedHashSet<String>()
+        val appliedAlbumKeys = LinkedHashSet<String>()
+        val appliedTrackIds = LinkedHashSet<String>()
         var succeededAlbums = 0
         var failed = 0
         val errors = mutableListOf<String>()
@@ -111,8 +119,14 @@ class BatchMatchService(
                     isManual = true,
                     quality = settings.preferredQuality,
                 )
-                tracks.forEach { appliedFingerprints += it.identity.fingerprintKey }
-                if (targetScope == CoverScope.ALBUM_DEFAULT) succeededAlbums++
+                tracks.forEach {
+                    appliedFingerprints += it.identity.fingerprintKey
+                    if (it.spwTrackId.isNotBlank()) appliedTrackIds += it.spwTrackId
+                }
+                if (targetScope == CoverScope.ALBUM_DEFAULT) {
+                    succeededAlbums++
+                    appliedAlbumKeys += groupKey
+                }
             } catch (error: Throwable) {
                 coroutineContext.ensureActive()
                 failed += tracks.size
@@ -123,7 +137,14 @@ class BatchMatchService(
         }
 
         autoMatchService.markItemsApplied(appliedFingerprints)
-        onMappingsMutated()
+        if (appliedFingerprints.isNotEmpty()) {
+            val affectedIds = repository.resolveAffectedTrackIds(
+                albumKeys = appliedAlbumKeys,
+                trackFingerprints = appliedFingerprints,
+                explicitTrackIds = appliedTrackIds,
+            )
+            notifyBatchMutated("batch-apply", affectedIds)
+        }
         return BatchExecutionReport(
             succeededTracks = appliedFingerprints.size,
             succeededAlbums = succeededAlbums,
@@ -136,12 +157,13 @@ class BatchMatchService(
      * 批量恢复单曲覆盖至所属专辑默认封面。
      */
     fun batchRestoreTracksToAlbumDefault(trackFingerprints: Collection<String>): Int {
+        val affectedIds = repository.resolveAffectedTrackIds(trackFingerprints = trackFingerprints)
         val removed = repository.batchRemoveMappings(
             trackFingerprintKeys = trackFingerprints,
             albumKeys = emptyList(),
             recordExclusion = false,
         )
-        if (removed > 0) onMappingsMutated()
+        if (removed > 0) notifyBatchMutated("batch-restore-default", affectedIds)
         return removed
     }
 
@@ -158,13 +180,20 @@ class BatchMatchService(
         val albumKeys = selectedMappings
             .filter { it.scope == CoverScope.ALBUM_DEFAULT }
             .map { it.targetKey }
+        val affectedIds = repository.resolveAffectedTrackIds(
+            albumKeys = albumKeys,
+            trackFingerprints = trackKeys,
+            explicitTrackIds = libraryTracks
+                .filter { it.identity.fingerprintKey in trackKeys || it.identity.albumKey in albumKeys }
+                .map { it.spwTrackId },
+        )
         val removed = repository.batchRemoveMappings(
             trackFingerprintKeys = trackKeys,
             albumKeys = albumKeys,
             recordExclusion = true,
             libraryTracks = libraryTracks,
         )
-        if (removed > 0) onMappingsMutated()
+        if (removed > 0) notifyBatchMutated("batch-delete", affectedIds)
         return removed
     }
 
